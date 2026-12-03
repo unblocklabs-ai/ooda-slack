@@ -11,7 +11,7 @@ import type {
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig } from "@unblocklabs/ooda-slack";
 
-const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open" };
+const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open", requireMention: false, allowSilentReply: false };
 const stateDir = fileURLToPath(new URL("../dist/", import.meta.url));
 const event = (ts = "1725550000.000001", overrides: Record<string, unknown> = {}) => ({
   type: "message", channel: "C123", ts, user: "U123", text: "hello", ...overrides,
@@ -107,7 +107,15 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
     transcripts: {
       dbPath: ":fixture:", agentId: "agent", listSessions: missing, getSession: missing, readActiveBranch: missing,
-      readVisibleDelta: missing, eventsSince: missing, getSessionByKey: () => null, getConversation: () => null,
+      readVisibleDelta: missing, eventsSince: missing,
+      getSessionByKey: (key: string) => [...committed.values()].some((item) => item.sessionKey === key)
+        ? {
+            sessionId: `session-${key}`, sessionKey: key, conversationId: `conv-${key}`, lane: "user",
+            parentSessionId: null, activeLeafEventId: null, rewriteGeneration: "0", status: "active",
+            title: null, createdAt: 0, updatedAt: 0,
+          }
+        : null,
+      getConversation: () => null,
     },
     cron: { list: missing, get: missing, upsert: missing, remove: missing, runNow: missing, onReconciled: missing },
     children: {
@@ -501,4 +509,38 @@ test("credential reload disconnects the old socket and delivers with the new acc
   const posted = await f.medium.deliver({ channelId: "C123", accountId: "replacement" }, "**unconverted**");
   assert.ok(posted.messageId);
   assert.equal(f.messages.get(posted.messageId), "**unconverted**");
+});
+
+test("participating thread wakes without re-tagging and NO_REPLY stays completely quiet without flashing", async (t) => {
+  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true, streamEdits: true, streamThrottleMs: 1, ackReaction: "eyes" });
+  f.controls.dispatch = async (input) => {
+    if (input.prompt.includes("ignore this banter")) {
+      input.onEvent?.({ type: "delta", text: "NO_" });
+      await delay(10);
+      input.onEvent?.({ type: "delta", text: "REPLY" });
+      return done(input, "NO_REPLY");
+    }
+    return done(input, "answered");
+  };
+  await f.start();
+  // 1. Untagged top-level channel message is ignored
+  await f.emit(event("10.1", { text: "random chatter" }));
+  assert.equal(f.dispatches.length, 0);
+  // 2. Tagged root starts a participating thread
+  await f.emit(event("10.2", { type: "app_mention", text: "<@UBOT> start thread" }));
+  await until(() => f.messages.size === 1);
+  assert.equal(f.dispatches.length, 1);
+  assert.doesNotMatch(f.dispatches[0].prompt, /NO_REPLY/);
+  // 3. Untagged follow-up in that thread wakes automatically and suppresses NO_REPLY without posting a draft
+  const postsBefore = f.calls.filter((c) => c.method === "chat.postMessage").length;
+  await f.emit(event("10.3", { thread_ts: "10.2", text: "ignore this banter" }));
+  await until(() => f.dispatches.length === 2);
+  await delay(20);
+  assert.match(f.dispatches[1].prompt, /NO_REPLY/);
+  assert.equal(f.calls.filter((c) => c.method === "chat.postMessage").length, postsBefore);
+  // 4. Disabling wakeOnParticipatingThread requires mention again
+  await f.reload({ requireMention: true, wakeOnParticipatingThread: false });
+  await f.emit(event("10.4", { thread_ts: "10.2", text: "another untagged reply" }));
+  await delay(15);
+  assert.equal(f.dispatches.length, 2);
 });

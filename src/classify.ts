@@ -31,7 +31,13 @@ function allows(entries: string[], userId: string): boolean {
     .replace(/^<@([^>|]+)(?:\|[^>]+)?>$/, "$1") === userId);
 }
 
-export function classifySlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
+export function classifySlackEvent(
+  event: SlackInboundEvent,
+  cfg: SlackConfig,
+  botUserId: string,
+  botId?: string,
+  hasThreadSession?: (sessionKey: string) => boolean,
+) {
   if (event.type !== "message" && event.type !== "app_mention") return null;
   const userId = event.user || event.bot_id;
   if (!event.channel || !event.ts || !userId || event.user === botUserId || (event.bot_id && event.bot_id === botId)) return null;
@@ -54,18 +60,33 @@ export function classifySlackEvent(event: SlackInboundEvent, cfg: SlackConfig, b
 
   const mention = `<@${botUserId}>`;
   const text = event.text ?? "";
-  if ((rule?.requireMention ?? defaults?.requireMention) && event.type !== "app_mention" && !text.includes(mention)) return null;
+  const mentioned = event.type === "app_mention" || text.includes(mention);
+  const mode: ReplyToMode = rule?.replyToMode ?? defaults?.replyToMode ?? cfg.replyToModeByChatType[chatType] ?? cfg.replyToMode;
+  const threadTs = event.thread_ts || (mode === "off" ? undefined : event.ts);
+  const sessionKey = slackSessionKey(chatType, event.channel, threadTs);
+  const participatingThread = Boolean(event.thread_ts && hasThreadSession?.(sessionKey));
+
+  const requireMention = chatType === "direct"
+    ? false
+    : (rule?.requireMention ?? defaults?.requireMention ?? cfg.requireMention);
+  const wakeOnParticipatingThread =
+    rule?.wakeOnParticipatingThread ?? defaults?.wakeOnParticipatingThread ?? cfg.wakeOnParticipatingThread;
+  if (requireMention && !mentioned && !(wakeOnParticipatingThread && participatingThread)) return null;
+
   const prompt = text.replaceAll(` ${mention} `, " ").replaceAll(mention, "").trim();
   if (!prompt && !event.files?.length) return null;
 
-  const mode: ReplyToMode = rule?.replyToMode ?? defaults?.replyToMode ?? cfg.replyToModeByChatType[chatType] ?? cfg.replyToMode;
-  const threadTs = event.thread_ts || (mode === "off" ? undefined : event.ts);
+  const allowSilentReply = chatType === "direct"
+    ? false
+    : Boolean((rule?.allowSilentReply ?? defaults?.allowSilentReply ?? cfg.allowSilentReply) && !mentioned);
+
   const principal: Principal = {
     medium: "slack", accountId: cfg.accountId, userId, channelId: event.channel, messageId: event.ts,
     threadTs, chatType, trustTier: "external_untrusted", isBot,
   };
   return {
-    sessionKey: slackSessionKey(chatType, event.channel, threadTs), principal, prompt,
+    sessionKey, principal, prompt,
     firstReplyOnly: mode === "first" && !event.thread_ts,
+    mentioned, participatingThread, allowSilentReply,
   };
 }

@@ -36,10 +36,17 @@ export class SlackReply {
   private nextFlushAt = 0;
   private readonly cfg: SlackConfig;
   private readonly delivery: ReplyDelivery;
+  private readonly silentCandidate: boolean;
 
-  constructor(cfg: SlackConfig, delivery: ReplyDelivery) {
+  constructor(cfg: SlackConfig, delivery: ReplyDelivery, silentCandidate = false) {
     this.cfg = cfg;
     this.delivery = delivery;
+    this.silentCandidate = silentCandidate;
+  }
+
+  private looksLikeSilentPrefix(text: string): boolean {
+    const trimmed = text.trim().replace(/^`+/, "");
+    return trimmed.length === 0 || "NO_REPLY".startsWith(trimmed);
   }
 
   onEvent(event: TurnEvent): void {
@@ -69,6 +76,9 @@ export class SlackReply {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.dirty = false;
+      if (this.silentCandidate && !this.posted.length && this.looksLikeSilentPrefix(this.buffer) && !this.active.size && !this.completed.size) {
+        return;
+      }
       const text = [this.buffer, this.progress()].filter((part) => part.trim()).join("\n\n");
       this.inFlight = this.render(text).catch(() => this.delivery.warn()).finally(() => {
         this.nextFlushAt = Date.now() + this.cfg.streamThrottleMs;
@@ -84,7 +94,8 @@ export class SlackReply {
     clearTimeout(this.timer);
     await this.inFlight;
     this.active.clear();
-    await this.render(noReply ? "" : text.trim() ? text : this.progress());
+    const isSilent = noReply || (this.silentCandidate && /^\s*`?NO_REPLY`?\s*$/.test(text));
+    await this.render(isSilent ? "" : text.trim() ? text : this.progress());
   }
 
   private async render(text: string): Promise<void> {

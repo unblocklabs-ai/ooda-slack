@@ -9,6 +9,8 @@ type Policy = "open" | "allowlist" | "disabled";
 interface ChannelRule {
   enabled?: boolean;
   requireMention?: boolean;
+  wakeOnParticipatingThread?: boolean;
+  allowSilentReply?: boolean;
   allowBots?: boolean;
   allowFrom?: string[];
   replyToMode?: ReplyToMode;
@@ -21,6 +23,9 @@ export interface SlackConfig {
   dmPolicy: Policy;
   groupPolicy: Policy;
   allowFrom: string[];
+  requireMention: boolean;
+  wakeOnParticipatingThread: boolean;
+  allowSilentReply: boolean;
   channels: Record<string, ChannelRule>;
   replyToMode: ReplyToMode;
   replyToModeByChatType: Partial<Record<SlackChatType, ReplyToMode>>;
@@ -77,11 +82,16 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     dmPolicy: choice(raw.dmPolicy, policies) ?? "allowlist",
     groupPolicy: choice(raw.groupPolicy, policies) ?? "allowlist",
     allowFrom: list(raw.allowFrom) ?? [],
+    requireMention: boolean(raw.requireMention) ?? true,
+    wakeOnParticipatingThread: boolean(raw.wakeOnParticipatingThread) ?? true,
+    allowSilentReply: boolean(raw.allowSilentReply) ?? true,
     channels: Object.fromEntries(Object.entries(record(raw.channels)).map(([channel, value]) => {
       const rule = record(value);
       return [channel, {
         enabled: boolean(rule.enabled),
         requireMention: boolean(rule.requireMention),
+        wakeOnParticipatingThread: boolean(rule.wakeOnParticipatingThread),
+        allowSilentReply: boolean(rule.allowSilentReply),
         allowBots: boolean(rule.allowBots),
         allowFrom: list(rule.allowFrom),
         replyToMode: choice(rule.replyToMode, modes),

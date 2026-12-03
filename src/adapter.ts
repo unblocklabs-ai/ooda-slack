@@ -12,6 +12,7 @@ import { boundedText, MAX_TEXT, plainSection, slackBlocks, slackError, splitSlac
 import { countTool, SlackReply, toolCounts, type ToolCounts } from "./reply.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
+const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
 const ENRICHMENT_MS = 1800;
 
 class SerialByKey {
@@ -156,18 +157,25 @@ export class SlackAdapter implements OodaMedium {
 
   private async receive(ack: () => Promise<void>, event: SlackInboundEvent): Promise<void> {
     const cfg = this.cfg;
-    const inbound = this.bot && classifySlackEvent(event, cfg, this.bot.userId, this.bot.botId);
+    const inbound = this.bot && classifySlackEvent(
+      event,
+      cfg,
+      this.bot.userId,
+      this.bot.botId,
+      (key) => this.host.transcripts.getSessionByKey(key) !== null,
+    );
     if (!inbound) {
       await ack();
       return;
     }
-    const { sessionKey, principal, firstReplyOnly } = inbound;
+    const { sessionKey, principal, firstReplyOnly, allowSilentReply } = inbound;
     const enriched = this.enrich(cfg, event, principal);
     await this.ingress.run(sessionKey, async () => {
       const { userName, images, attachments, notes } = await enriched;
       principal.userName = userName;
       const text = [inbound.prompt, ...notes].filter(Boolean).join("\n");
-      const prompt = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
+      const labeled = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
+      const prompt = allowSilentReply ? `${labeled}\n\n${SILENT_REPLY_HINT}` : labeled;
       const occurredAt = Number(event.ts) * 1000;
       const receipt = this.host.commitIngress({
         eventKey: `slack:${event.channel}:${event.ts}`, sessionKey, prompt, displayText: inbound.prompt,
@@ -191,7 +199,10 @@ export class SlackAdapter implements OodaMedium {
           });
           if (steered) return;
         }
-        await this.turns.run(sessionId, () => this.runReply(cfg, { sessionId, sessionKey, prompt, principal, images }, firstReplyOnly));
+        await this.turns.run(
+          sessionId,
+          () => this.runReply(cfg, { sessionId, sessionKey, prompt, principal, images }, firstReplyOnly, allowSilentReply),
+        );
       };
       void this.track(work().finally(async () => {
         if (cfg.ackReaction && await added) await this.react("remove", event, cfg.ackReaction);
@@ -277,7 +288,12 @@ export class SlackAdapter implements OodaMedium {
     return target;
   }
 
-  private async runReply(cfg: SlackConfig, request: DispatchAcceptedTurnInput, firstReplyOnly: boolean): Promise<void> {
+  private async runReply(
+    cfg: SlackConfig,
+    request: DispatchAcceptedTurnInput,
+    firstReplyOnly: boolean,
+    allowSilentReply = false,
+  ): Promise<void> {
     const { principal, sessionId } = request;
     if (!principal.channelId) throw new Error("Slack turn missing channel ID");
     const origin = { channelId: principal.channelId, threadTs: principal.threadTs, accountId: principal.accountId };
@@ -293,7 +309,7 @@ export class SlackAdapter implements OodaMedium {
         await this.write(source, address, "delete", () => this.web.chat.delete({ channel: address.channelId, ts }), ts);
       },
       warn: () => this.host.logger.warn("Slack streaming reply write failed"),
-    });
+    }, allowSilentReply);
     const stopPresence = this.turnPresence(cfg, sessionId, origin);
     try {
       let result;

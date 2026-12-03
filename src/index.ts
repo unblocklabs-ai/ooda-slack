@@ -1,9 +1,12 @@
-import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
+import { readFileSync } from "node:fs";
+import { defineOodaPlugin, type OodaPluginManifest } from "@unblocklabs/ooda-sdk";
 import { SlackAdapter } from "./adapter.js";
 import { createSlackTools } from "./tools.js";
 
+const manifest = JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")) as OodaPluginManifest;
+
 export default defineOodaPlugin({
-  manifest: { id: "ooda-slack", name: "OODA Slack Medium", version: "0.1.0", sdkApiVersion: 1, entry: "./dist/index.js" },
+  manifest,
   register(api) {
     const medium = new SlackAdapter(api.host);
     api.registerMedium(medium);
