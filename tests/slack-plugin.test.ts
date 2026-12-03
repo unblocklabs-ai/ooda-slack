@@ -1,0 +1,504 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import test, { type TestContext } from "node:test";
+import { SocketModeClient } from "@slack/socket-mode";
+import { WebClient, type WebAPICallResult } from "@slack/web-api";
+import type {
+  ChildLifecycleEvents, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
+  OodaMedium, OodaTool, RunnerTurnResult, ToolCallContext,
+} from "@unblocklabs/ooda-sdk";
+import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig } from "@unblocklabs/ooda-slack";
+
+const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open" };
+const stateDir = fileURLToPath(new URL("../dist/", import.meta.url));
+const event = (ts = "1725550000.000001", overrides: Record<string, unknown> = {}) => ({
+  type: "message", channel: "C123", ts, user: "U123", text: "hello", ...overrides,
+});
+
+function done(input: DispatchAcceptedTurnInput, text = ""): RunnerTurnResult {
+  return { sessionId: input.sessionId, runId: "run-1", runner: "fixture", model: "fixture", durationMs: 0, text };
+}
+
+async function until(condition: () => unknown): Promise<void> {
+  const deadline = Date.now() + 1500;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, "timed out waiting for Slack/plugin action");
+    await delay(2);
+  }
+}
+
+function gate() {
+  return Promise.withResolvers<void>();
+}
+
+function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
+  const log: string[] = [];
+  const warnings: string[] = [];
+  const committed = new Map<string, IngestMessageInput>();
+  const dispatches: DispatchAcceptedTurnInput[] = [];
+  const running = new Set<string>();
+  const steers: [string, string][] = [];
+  const intents: Parameters<OodaHostContext["recordOutboundIntent"]>[0][] = [];
+  const calls: { method: string; args: Record<string, unknown>; at: number }[] = [];
+  const messages = new Map<string, string>();
+  const cardIds = new Map<string, string>();
+  const spawned = new Set<Parameters<ChildLifecycleEvents["onSpawned"]>[0]>();
+  const progress = new Set<Parameters<ChildLifecycleEvents["onProgress"]>[0]>();
+  const ended = new Set<Parameters<ChildLifecycleEvents["onEnded"]>[0]>();
+  const controls = {
+    beforeCommit: (_input: IngestMessageInput) => {},
+    dispatch: async (input: DispatchAcceptedTurnInput) => done(input),
+    steer: (_text: string) => false,
+    slack: async (_method: string, _args: Record<string, unknown>): Promise<WebAPICallResult | undefined> => undefined,
+  };
+  let socket: SocketModeClient | undefined;
+  let connects = 0;
+  let disconnects = 0;
+  t.mock.method(SocketModeClient.prototype, "start", async function (this: SocketModeClient) {
+    socket = this;
+    connects++;
+    return { ok: true };
+  });
+  t.mock.method(SocketModeClient.prototype, "disconnect", async () => { disconnects++; });
+  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown> = {}) => {
+    calls.push({ method, args, at: Date.now() });
+    log.push(method);
+    const override = await controls.slack(method, args);
+    if (override) return override;
+    switch (method) {
+      case "auth.test": return { ok: true, user_id: "UBOT", bot_id: "BSELF" };
+      case "users.info": return { ok: true, user: { profile: { display_name: "  Avery  Lee " } } };
+      case "users.list": return { ok: true, members: [{ id: "U123" }] };
+      case "chat.postMessage": {
+        const ts = `post-${calls.length}`;
+        messages.set(ts, String(args.text));
+        return { ok: true, ts };
+      }
+      case "chat.update": {
+        assert.ok(messages.has(String(args.ts)), "cannot update before creation");
+        messages.set(String(args.ts), String(args.text));
+        return { ok: true, ts: args.ts };
+      }
+      case "chat.delete":
+        assert.ok(messages.delete(String(args.ts)), "cannot delete a missing message");
+        return { ok: true, ts: args.ts };
+      case "reactions.add": case "reactions.remove": return { ok: true };
+      case "reactions.get": return { ok: true, message: { reactions: [{ name: "eyes" }] } };
+      case "conversations.history": return { ok: true, messages: [{ text: "history" }] };
+      case "conversations.replies": return { ok: true, messages: [{ text: "thread" }] };
+      case "conversations.open": return { ok: true, channel: { id: "D123" } };
+      case "files.info": return { ok: true, file: { url_private: "https://files.slack.com/a/file.txt" } };
+      default: throw new Error(`Unexpected Web API call: ${method}`);
+    }
+  });
+  t.mock.method(WebClient.prototype, "filesUploadV2", async (args: Record<string, unknown>) => {
+    calls.push({ method: "files.uploadV2", args, at: Date.now() });
+    assert.ok((await readFile(String(args.file))).length > 0);
+    return { ok: true, files: [{ ok: true, files: [{ id: "NEWFILE" }] }] };
+  });
+
+  const noop = () => {};
+  const missing = () => { throw new Error("Unexpected host call"); };
+  const host: OodaHostContext = {
+    agentId: "agent", agentName: "Agent", workspace: stateDir, stateDir, timezone: "UTC", sdkApiVersion: 1,
+    config: {}, pluginConfig: { ...config, ...settings },
+    logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
+    transcripts: {
+      dbPath: ":fixture:", agentId: "agent", listSessions: missing, getSession: missing, readActiveBranch: missing,
+      readVisibleDelta: missing, eventsSince: missing, getSessionByKey: () => null, getConversation: () => null,
+    },
+    cron: { list: missing, get: missing, upsert: missing, remove: missing, runNow: missing, onReconciled: missing },
+    children: {
+      onSpawned: (handler) => { spawned.add(handler); return () => { spawned.delete(handler); }; },
+      onProgress: (handler) => { progress.add(handler); return () => { progress.delete(handler); }; },
+      onEnded: (handler) => { ended.add(handler); return () => { ended.delete(handler); }; },
+      setCardMessageId: (id, ts) => { cardIds.set(id, ts); },
+    },
+    commitIngress(input) {
+      controls.beforeCommit(input);
+      const accepted = !committed.has(input.eventKey);
+      if (accepted) committed.set(input.eventKey, input);
+      log.push(accepted ? "commit" : "duplicate");
+      return { accepted, sessionId: `session:${input.sessionKey}`, conversationId: "conversation" };
+    },
+    ingestHistoricalEvent: missing,
+    async dispatchTurn(input) {
+      log.push("dispatch");
+      dispatches.push(input);
+      running.add(input.sessionId);
+      try { return await controls.dispatch(input); } finally { running.delete(input.sessionId); }
+    },
+    isSessionRunning: (id) => running.has(id),
+    async steerSession(id, text) { steers.push([id, text]); return controls.steer(text); },
+    abortSession: missing, executeTool: missing, listTools: missing, deliverToMedium: missing,
+    recordOutboundIntent: (intent) => { intents.push(intent); log.push(`intent:${intent.status}`); },
+    onConfigReload: () => noop, onMessageCommitted: missing, onTurnEnded: missing,
+  };
+  const registered: OodaMedium[] = [];
+  const tools = new Map<string, OodaTool>();
+  const setup = Promise.resolve(plugin.register({
+    host, registerMedium: (medium) => registered.push(medium), registerTool: (tool) => tools.set(tool.name, tool),
+    registerTools: missing, registerRunner: missing, registerWakeContributor: missing, registerObserver: missing, registerService: missing,
+  }));
+  t.after(async () => { await setup; await registered[0]?.stop(); });
+
+  function emit(payload = event(), failAck = false) {
+    assert.ok(socket);
+    socket.emit(payload.type, {
+      event: payload,
+      async ack() {
+        log.push("ack");
+        if (failAck) throw new Error("socket closed");
+      },
+    });
+  }
+  function tool(name: string, params: Record<string, unknown>, input = dispatches[0]) {
+    const ctx: ToolCallContext = {
+      agentId: "agent", runId: "run-1", sessionId: input.sessionId, conversationId: "conversation",
+      sessionKey: input.sessionKey, principal: input.principal, lane: "user", workspace: stateDir,
+    };
+    const registeredTool = tools.get(name);
+    assert.ok(registeredTool);
+    assert.equal(registeredTool.parameters.type, "object");
+    return registeredTool.execute(params, ctx);
+  }
+  return {
+    host, log, warnings, controls, committed, dispatches, steers, intents, calls, messages, cardIds, spawned, progress, ended,
+    emit, tool, get medium() { return registered[0]; }, get connects() { return connects; }, get disconnects() { return disconnects; },
+    async start() { await setup; assert.equal(registered[0].id, "slack"); await registered[0].start(); log.length = 0; },
+    async reload(next: Record<string, unknown>) {
+      assert.ok(registered[0].onConfigReload);
+      await registered[0].onConfigReload({ ...host.pluginConfig, ...next });
+    },
+  };
+}
+
+test("Socket Mode commits before ACK and dispatches once across message/app_mention", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.emit(event(undefined, { text: "<@UBOT> hello" }));
+  f.emit(event(undefined, { type: "app_mention", text: "<@UBOT> hello" }));
+  await until(() => f.log.filter((e) => e === "ack").length === 2);
+  assert.deepEqual(f.log, ["commit", "ack", "dispatch", "duplicate", "ack"]);
+  assert.equal(f.dispatches[0].prompt, "hello");
+  assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:1725550000.000001");
+});
+
+test("commit failure leaves Slack unacknowledged; ACK failure after commit does not strand a turn", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.controls.beforeCommit = () => { throw new Error("write failed"); };
+  f.emit();
+  await until(() => f.warnings.length === 1);
+  assert.deepEqual(f.log, []);
+  assert.equal(f.committed.size, 0);
+  f.controls.beforeCommit = () => {};
+  f.emit(event(), true);
+  await until(() => f.dispatches.length === 1);
+  f.emit();
+  await until(() => f.log.at(-1) === "ack" && f.log.includes("duplicate"));
+  assert.deepEqual(f.log, ["commit", "ack", "dispatch", "duplicate", "ack"]);
+});
+
+test("classifies a deterministic DM, channel or group route; per-channel mode overrides chat type then global", () => {
+  const cfg = normalizeSlackConfig({
+    ...config, replyToMode: "off", replyToModeByChatType: { dm: "all", group: "first" },
+    channels: { DOVERRIDE: { replyToMode: "off" }, COVERRIDE: { replyToMode: "all" } },
+  }, stateDir);
+  for (const [channel, type, originalThread, expectedThread, first] of [
+    ["C123", "channel", undefined, undefined, false],
+    ["D123", "direct", undefined, "2.1", false],
+    ["G123", "group", undefined, "2.1", true],
+    ["DOVERRIDE", "direct", undefined, undefined, false],
+    ["COVERRIDE", "channel", undefined, "2.1", false],
+    ["C123", "channel", "1.0", "1.0", false],
+    ["G123", "group", "1.0", "1.0", false],
+  ] as const) {
+    const route = classifySlackEvent(event("2.1", { channel, thread_ts: originalThread }), cfg, "UBOT");
+    assert.ok(route);
+    assert.equal(route.principal.chatType, type);
+    assert.equal(route.principal.threadTs, expectedThread);
+    assert.equal(route.firstReplyOnly, first);
+    assert.equal(route.sessionKey, `slack:${type === "direct" ? "dm" : "channel"}:${channel}${expectedThread ? `:thread:${expectedThread}` : ""}`);
+  }
+});
+
+test("allowlists and mention gates filter before commit; reload permits other bots but never self", async (t) => {
+  const f = fixture(t, { dmPolicy: "allowlist", groupPolicy: "allowlist", allowFrom: ["slack:<@U123>"] });
+  await f.start();
+  const bot = (ts: string, bot_id = "BOTHER", user = "U123") => event(ts, { bot_id, user, subtype: "bot_message", text: "<@UBOT> hi" });
+  f.emit(event("1.0", { channel: "D123", user: "UNLISTED" }));
+  f.emit(event("2.0"));
+  f.emit(event("3.0", { subtype: "message_changed" }));
+  f.emit(bot("4.0"));
+  await until(() => f.log.length === 4);
+  assert.deepEqual(f.log, ["ack", "ack", "ack", "ack"]);
+  await f.reload({ allowBots: true, channels: { C123: { requireMention: true } } });
+  f.emit(event("5.0"));
+  f.emit(bot("6.0", "BSELF"));
+  f.emit(bot("7.0", "BOTHER", "UBOT"));
+  f.emit(bot("8.0"));
+  f.emit(event("9.0", { channel: "D123" }));
+  await until(() => f.dispatches.length === 2);
+  assert.equal(f.committed.size, 2);
+  assert.equal(f.dispatches[0].principal.isBot, true);
+  assert.equal(f.dispatches[0].prompt, "hi");
+  assert.equal(f.dispatches[1].principal.chatType, "direct");
+  assert.equal(f.connects, 1);
+});
+
+test("first threads only the first implicit reply, all threads every reply, off only honors existing threads", async (t) => {
+  const f = fixture(t, { streamEdits: false });
+  f.controls.dispatch = async (input) => {
+    await f.tool("message", { action: "send", text: "one" }, input);
+    await f.tool("message", { action: "send", text: "two" }, input);
+    return done(input, "final");
+  };
+  await f.start();
+  for (const [i, mode, thread, expected] of [
+    [1, "first", undefined, ["1.0", undefined, undefined]],
+    [2, "all", undefined, ["2.0", "2.0", "2.0"]],
+    [3, "off", undefined, [undefined, undefined, undefined]],
+    [4, "off", "0.0", ["0.0", "0.0", "0.0"]],
+  ] as const) {
+    await f.reload({ replyToMode: mode });
+    f.emit(event(`${i}.0`, { thread_ts: thread }));
+    await until(() => f.messages.size === i * 3);
+    assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").slice(-3).map(({ args }) => args.thread_ts), expected);
+  }
+});
+
+test("authenticated file shares reach commit and dispatch; external hosts never receive the bot token", async (t) => {
+  const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const f = fixture(t, { labelSenders: true, downloadsDir: dir, ackReaction: ":eyes:" });
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {
+    requests.push(url.href);
+    assert.deepEqual(options.headers, { Authorization: "Bearer xoxb-fixture" });
+    assert.equal(options.redirect, "error");
+    return new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/png" } });
+  });
+  await f.start();
+  f.emit(event("1.0", { subtype: "file_share", text: "", files: [
+    { name: "../photo.png", url_private: "https://files.slack.com/a/photo.png" },
+    { name: "bogus", url_private_download: "https://files.slack.com.example.net/a" },
+  ] }));
+  await until(() => f.log.includes("reactions.remove"));
+  f.emit(event("2.0"));
+  await until(() => f.dispatches.length === 2);
+  const saved = f.committed.get("slack:C123:1.0");
+  const attachment = saved?.attachments?.[0];
+  assert.ok(attachment);
+  assert.ok(attachment.localPath.startsWith(dir + "/"));
+  assert.deepEqual(await readFile(attachment.localPath), Buffer.from([1, 2, 3]));
+  assert.deepEqual(requests, ["https://files.slack.com/a/photo.png"]);
+  assert.deepEqual(saved?.images, [{ data: "AQID", mimeType: "image/png" }]);
+  assert.deepEqual(f.dispatches[0].images, saved?.images);
+  assert.match(f.dispatches[0].prompt, /^From: Avery Lee \(U123\)\n\[Attached file:/);
+  assert.match(f.dispatches[0].prompt, /attachment unavailable: bogus/);
+  assert.equal(f.calls.filter(({ method }) => method === "users.info").length, 1);
+  assert.deepEqual(f.log.slice(0, 6), ["users.info", "commit", "ack", "reactions.add", "dispatch", "reactions.remove"]);
+  assert.deepEqual(f.calls.find(({ method }) => method === "reactions.add")?.args, { channel: "C123", timestamp: "1.0", name: "eyes" });
+});
+
+test("steer uses the committed session ID; false and followup queue without starting overlapping turns", async (t) => {
+  const f = fixture(t, { replyToMode: "off", ackReaction: "eyes" });
+  const hold = gate();
+  t.after(() => hold.resolve());
+  f.controls.steer = (text) => text === "interrupt";
+  f.controls.dispatch = async (input) => {
+    if (input.prompt === "hold") await hold.promise;
+    return done(input);
+  };
+  f.controls.slack = async (method) => method === "reactions.add" ? { ok: false, error: "missing_scope" } : undefined;
+  await f.start();
+  try {
+    f.emit(event("1.0", { text: "hold" }));
+    await until(() => f.dispatches.length === 1);
+    f.emit(event("2.0", { text: "interrupt" }));
+    f.emit(event("3.0", { text: "fallback" }));
+    await until(() => f.steers.length === 2);
+    assert.deepEqual(f.steers, [[f.dispatches[0].sessionId, "interrupt"], [f.dispatches[0].sessionId, "fallback"]]);
+    await f.reload({ queueMode: "followup" });
+    f.emit(event("4.0", { text: "followup" }));
+    await until(() => f.log.filter((e) => e === "ack").length === 4);
+    assert.equal(f.dispatches.length, 1);
+  } finally {
+    hold.resolve();
+  }
+  await until(() => f.dispatches.length === 3);
+  assert.equal(f.steers.length, 2);
+  assert.deepEqual(f.dispatches.map(({ prompt }) => prompt), ["hold", "fallback", "followup"]);
+  assert.equal(f.warnings.length, 0);
+});
+
+test("mrkdwn converts prose and leaves inline, fenced and unfinished code byte-for-byte", () => {
+  const markdown = "## Hello `**x**`\n[docs](https://example.com/a(b)) and ~~old~~\n```js\n**code**\n```\n**done**\n~~~\n## code\n";
+  assert.equal(markdownToSlack(markdown), "*Hello `**x**`*\n<https://example.com/a(b)|docs> and ~old~\n```js\n**code**\n```\n*done*\n~~~\n## code\n");
+});
+
+test("streaming coalesces deltas behind in-flight writes, throttles edits, and keeps final chunks lossless", async (t) => {
+  const f = fixture(t, { streamThrottleMs: 40, progressCards: true });
+  const releasePost = gate();
+  const releaseTurn = gate();
+  f.controls.slack = async (method) => {
+    if (method === "chat.postMessage" && f.messages.size === 0) await releasePost.promise;
+    return undefined;
+  };
+  const tail = "\n  " + "x".repeat(3899 - "*hello* and done\n  ".length) + "🧭" + "z".repeat(600) + "\n";
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "tool_start", toolCallId: "lookup", toolName: "lookup", args: {} });
+    input.onEvent?.({ type: "delta", text: "**hello**" });
+    await releaseTurn.promise;
+    return done(input, "**hello** and done" + tail);
+  };
+  await f.start();
+  try {
+    f.emit();
+    await until(() => f.calls.some(({ method }) => method === "chat.postMessage"));
+    assert.deepEqual(f.log.slice(-2), ["intent:in_flight", "chat.postMessage"]);
+    assert.equal(f.calls.at(-1)?.args.text, "*hello*\n\nRunning: lookup");
+    const update = f.dispatches[0].onEvent;
+    update?.({ type: "tool_end", toolCallId: "lookup", toolName: "lookup", isError: false, durationMs: 1 });
+    update?.({ type: "delta", text: " and" });
+    update?.({ type: "delta", text: " done" });
+    await delay(10);
+    assert.equal(f.calls.filter(({ method }) => method.startsWith("chat.")).length, 1);
+    const releasedAt = Date.now();
+    releasePost.resolve();
+    await until(() => f.calls.some(({ method }) => method === "chat.update"));
+    const edit = f.calls.find(({ method }) => method === "chat.update");
+    assert.equal(edit?.args.text, "*hello* and done\n\nCompleted: lookup ×1");
+    assert.ok(edit && edit.at - releasedAt >= 35, "live write ran before throttle window");
+  } finally {
+    releasePost.resolve();
+    releaseTurn.resolve();
+  }
+  await f.medium.stop();
+  assert.ok(f.messages.size > 1);
+  assert.equal([...f.messages.values()].join(""), "*hello* and done" + tail);
+  for (const chunk of f.messages.values()) {
+    assert.ok(chunk.length <= 3900);
+    assert.equal(Buffer.from(chunk).toString(), chunk);
+  }
+  for (const [before, after] of f.intents.filter((intent) => intent.status === "in_flight").map((before) => [
+    before, f.intents.find((intent) => intent.operationId === before.operationId && intent.status === "committed"),
+  ] as const)) {
+    assert.equal(after?.sessionId, f.dispatches[0].sessionId);
+    assert.equal(after?.target.threadTs, before.target.threadTs);
+    assert.equal(typeof after?.platformReceipt?.messageId, "string");
+  }
+  assert.equal(f.intents.at(-1)?.runId, "run-1");
+});
+
+test("silent turns are nudged in the active session, and noReply clears a streamed draft", async (t) => {
+  const f = fixture(t, { turnPresenceSec: 0.025 });
+  const finish = gate();
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "draft" });
+    await finish.promise;
+    return { ...done(input, "must not appear"), noReply: true };
+  };
+  await f.start();
+  try {
+    f.emit();
+    await until(() => f.messages.size === 1 && f.steers.length > 0);
+    assert.equal(f.steers[0][0], f.dispatches[0].sessionId);
+    assert.match(f.steers[0][1], /progress update/);
+  } finally {
+    finish.resolve();
+  }
+  await f.medium.stop();
+  assert.equal(f.messages.size, 0);
+  assert.equal(f.steers.length, 1);
+});
+
+test("subagent lifecycle serializes Block Kit updates onto a single persisted card", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  await f.start();
+  const child: ChildRunInfo = {
+    runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
+    runner: "fixture", model: null, status: "running", medium: "slack", channelId: "C123", threadTs: "1.0",
+    cardMessageId: null, startedAt: 1, endedAt: null, resultText: null, error: null,
+  };
+  await Promise.all([
+    ...[...f.spawned].map((cb) => cb(child)),
+    ...[...f.progress].map((cb) => cb({ runId: child.runId, childSessionId: "child", parentSessionId: "parent", toolName: "search", statusText: "Looking" })),
+    ...[...f.ended].map((cb) => cb({ ...child, status: "completed", endedAt: 2, resultText: "Found it" })),
+  ]);
+  const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
+  assert.deepEqual(writes.map(({ method }) => method), ["chat.postMessage", "chat.update", "chat.update"]);
+  const cardTs = f.cardIds.get(child.runId);
+  assert.equal(writes[0].args.thread_ts, "1.0");
+  assert.ok(cardTs);
+  assert.equal(writes[1].args.ts, cardTs);
+  assert.equal(writes[2].args.ts, cardTs);
+  assert.match(String(writes[1].args.text), /search ×1\nLooking/);
+  assert.deepEqual(writes[2].args.blocks, [
+    { type: "section", text: { type: "plain_text", text: "Research — completed" } },
+    { type: "section", text: { type: "plain_text", text: "Tools: search ×1\nFound it" } },
+  ]);
+  assert.equal(f.intents.at(-1)?.sessionId, "parent");
+  assert.equal(f.intents.at(-1)?.runId, "child-run");
+  await f.medium.stop();
+  assert.equal(f.spawned.size + f.progress.size + f.ended.size, 0);
+});
+
+test("registered tools route Slack actions, transfer files, and maintain a Block Kit progress card", async (t) => {
+  const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const f = fixture(t, { downloadsDir: dir });
+  t.mock.method(globalThis, "fetch", async (url: URL, request: RequestInit) => {
+    assert.equal(url.href, "https://files.slack.com/a/file.txt");
+    assert.deepEqual(request.headers, { Authorization: "Bearer xoxb-fixture" });
+    return new Response("fixture");
+  });
+  await f.start();
+  f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const call = (action: string, params: Record<string, unknown> = {}) => f.tool("message", { action, ...params });
+  const post = await call("send", { text: "**ready**", target: "<#C123|channel>" });
+  const ts = post.details?.ts;
+  assert.equal(typeof ts, "string");
+  const send = f.calls.find(({ method }) => method === "chat.postMessage");
+  assert.equal(send?.args.thread_ts, "1.0");
+  assert.equal(send?.args.text, "*ready*");
+  assert.deepEqual((await call("read", { threadTs: "1.0" })).details?.messages, [{ text: "thread" }]);
+  assert.deepEqual((await call("read", { limit: 2 })).details?.messages, [{ text: "history" }]);
+  await call("react", { ts, emoji: ":eyes:" });
+  assert.deepEqual((await call("reactions", { ts })).details?.message, { reactions: [{ name: "eyes" }] });
+  assert.deepEqual((await call("member-info")).details?.members, [{ id: "U123" }]);
+  assert.deepEqual((await call("conversation-open", { userId: "<@U123>" })).details?.channel, { id: "D123" });
+  assert.deepEqual(f.calls.at(-1)?.args, { users: "U123" });
+  await call("edit", { ts, text: "done" });
+  assert.equal(f.messages.get(String(ts)), "done");
+  await call("delete", { ts });
+  assert.equal(f.messages.has(String(ts)), false);
+  const downloaded = await call("download-file", { fileId: "F123" });
+  const path = String(downloaded.details?.localPath);
+  assert.equal(await readFile(path, "utf8"), "fixture");
+  await call("upload-file", { path });
+  assert.equal(f.calls.at(-1)?.args.thread_ts, "1.0");
+  const card = await f.tool("progress_card", { action: "create", title: "Build", steps: ["Compile"] });
+  const cardTs = card.details?.ts;
+  await f.tool("progress_card", { action: "update", ts: cardTs, title: "Build", steps: [{ label: "Compile", status: "OK" }] });
+  assert.match(String(f.calls.at(-1)?.args.text), /Compile — OK/);
+  await f.tool("progress_card", { action: "complete", ts: cardTs, title: "Build" });
+  assert.equal(f.messages.get(String(cardTs)), "Build — Complete");
+  assert.equal(f.intents.find(({ status }) => status === "committed")?.runId, "run-1");
+});
+
+test("credential reload disconnects the old socket and delivers with the new account", async (t) => {
+  const f = fixture(t, { formatMrkdwn: false });
+  await f.start();
+  await f.reload({ appToken: "xapp-other", botToken: "xoxb-other", accountId: "replacement" });
+  assert.equal(f.connects, 2);
+  assert.equal(f.disconnects, 1);
+  await assert.rejects(f.medium.deliver({ channelId: "C123", accountId: "default" }, "wrong account"), /different account/);
+  const posted = await f.medium.deliver({ channelId: "C123", accountId: "replacement" }, "**unconverted**");
+  assert.ok(posted.messageId);
+  assert.equal(f.messages.get(posted.messageId), "**unconverted**");
+});

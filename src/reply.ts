@@ -1,0 +1,105 @@
+import type { TurnEvent } from "@unblocklabs/ooda-sdk";
+import type { SlackConfig } from "./config.js";
+import { markdownToSlack } from "./mrkdwn.js";
+import { boundedText, splitSlackText } from "./outbound.js";
+
+interface ReplyDelivery {
+  post(text: string): Promise<string>;
+  update(ts: string, text: string): Promise<void>;
+  delete(ts: string): Promise<void>;
+  warn(): void;
+}
+
+export type ToolCounts = Map<string, { done: number; failed: number }>;
+
+export function countTool(tools: ToolCounts, name: string, isError?: boolean): void {
+  const count = tools.get(name) ?? { done: 0, failed: 0 };
+  count.done++;
+  if (isError) count.failed++;
+  tools.set(name, count);
+}
+
+export function toolCounts(tools: ToolCounts): string {
+  return Array.from(tools, ([name, { done, failed }]) => `${name} ×${done}${failed ? ` (${failed} failed)` : ""}`).join(" · ");
+}
+
+/** A logical reply owns its segments, with at most one render in flight. */
+export class SlackReply {
+  private readonly posted: { ts: string; text: string }[] = [];
+  private readonly active = new Map<string, string>();
+  private readonly completed: ToolCounts = new Map();
+  private buffer = "";
+  private timer?: NodeJS.Timeout;
+  private inFlight?: Promise<void>;
+  private dirty = false;
+  private finished = false;
+  private nextFlushAt = 0;
+  private readonly cfg: SlackConfig;
+  private readonly delivery: ReplyDelivery;
+
+  constructor(cfg: SlackConfig, delivery: ReplyDelivery) {
+    this.cfg = cfg;
+    this.delivery = delivery;
+  }
+
+  onEvent(event: TurnEvent): void {
+    if (this.finished) return;
+    if (event.type === "delta" && this.cfg.streamEdits) {
+      this.buffer += event.text;
+    } else if (event.type === "tool_start" && this.cfg.progressCards) {
+      this.active.set(event.toolCallId, event.toolName);
+    } else if (event.type === "tool_end" && this.cfg.progressCards) {
+      this.active.delete(event.toolCallId);
+      countTool(this.completed, event.toolName, event.isError);
+    } else {
+      return;
+    }
+    this.dirty = true;
+    this.schedule();
+  }
+
+  private progress(): string {
+    const active = this.active.size ? `Running: ${[...new Set(this.active.values())].join(", ")}` : "";
+    const completed = this.completed.size ? `Completed: ${toolCounts(this.completed)}` : "";
+    return boundedText([active, completed].filter(Boolean).join(" | "), 500);
+  }
+
+  private schedule(): void {
+    if (this.finished || !this.dirty || this.timer || this.inFlight) return;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.dirty = false;
+      const text = [this.buffer, this.progress()].filter((part) => part.trim()).join("\n\n");
+      this.inFlight = this.render(text).catch(() => this.delivery.warn()).finally(() => {
+        this.nextFlushAt = Date.now() + this.cfg.streamThrottleMs;
+        this.inFlight = undefined;
+        this.schedule();
+      });
+    }, Math.max(0, this.nextFlushAt - Date.now()));
+    this.timer.unref();
+  }
+
+  async finish(text: string, noReply = false): Promise<void> {
+    this.finished = true;
+    clearTimeout(this.timer);
+    await this.inFlight;
+    this.active.clear();
+    await this.render(noReply ? "" : text.trim() ? text : this.progress());
+  }
+
+  private async render(text: string): Promise<void> {
+    const chunks = splitSlackText(this.cfg.formatMrkdwn ? markdownToSlack(text) : text);
+    for (const [i, chunk] of chunks.entries()) {
+      const posted = this.posted[i];
+      if (!posted) this.posted.push({ ts: await this.delivery.post(chunk), text: chunk });
+      else if (chunk !== posted.text) {
+        await this.delivery.update(posted.ts, chunk);
+        posted.text = chunk;
+      }
+    }
+    while (this.posted.length > chunks.length) {
+      await this.delivery.delete(this.posted[this.posted.length - 1].ts);
+      this.posted.pop();
+    }
+  }
+}
