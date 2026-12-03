@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { SocketModeClient } from "@slack/socket-mode";
 import { WebClient, type WebAPICallResult } from "@slack/web-api";
 import type {
-  ChildLifecycleEvents, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
+  ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
   OodaMedium, OodaTool, RunnerTurnResult, ToolCallContext,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig } from "@unblocklabs/ooda-slack";
@@ -37,6 +37,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   const log: string[] = [];
   const warnings: string[] = [];
   const committed = new Map<string, IngestMessageInput>();
+  const receipts = new Map<string, string>();
   const dispatches: DispatchAcceptedTurnInput[] = [];
   const running = new Set<string>();
   const steers: [string, string][] = [];
@@ -44,9 +45,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   const calls: { method: string; args: Record<string, unknown>; at: number }[] = [];
   const messages = new Map<string, string>();
   const cardIds = new Map<string, string>();
-  const spawned = new Set<Parameters<ChildLifecycleEvents["onSpawned"]>[0]>();
-  const progress = new Set<Parameters<ChildLifecycleEvents["onProgress"]>[0]>();
-  const ended = new Set<Parameters<ChildLifecycleEvents["onEnded"]>[0]>();
+  const childListeners = new Set<(event: ChildLifecycleEvent) => void | Promise<void>>();
   const controls = {
     beforeCommit: (_input: IngestMessageInput) => {},
     dispatch: async (input: DispatchAcceptedTurnInput) => done(input),
@@ -103,35 +102,36 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   const missing = () => { throw new Error("Unexpected host call"); };
   const host: OodaHostContext = {
     agentId: "agent", agentName: "Agent", workspace: stateDir, stateDir, timezone: "UTC", sdkApiVersion: 1,
-    config: {}, pluginConfig: { ...config, ...settings },
+    sdkMinorVersion: 0,
+    defaults: { thinkingLevel: "off", autoApproveRunnerPrompts: false, claudeIdleTimeoutSec: 0 },
+    pluginConfig: { ...config, ...settings },
     logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
     transcripts: {
-      dbPath: ":fixture:", agentId: "agent", listSessions: missing, getSession: missing, readActiveBranch: missing,
-      readVisibleDelta: missing, eventsSince: missing,
+      agentId: "agent", listSessions: missing, getSession: missing, readActiveBranch: missing,
+      readVisibleDelta: missing, onCommitted: missing,
       getSessionByKey: (key: string) => [...committed.values()].some((item) => item.sessionKey === key)
         ? {
-            sessionId: `session-${key}`, sessionKey: key, conversationId: `conv-${key}`, lane: "user",
+            sessionId: `session:${key}`, sessionKey: key, conversationId: "conversation", lane: "user",
             parentSessionId: null, activeLeafEventId: null, rewriteGeneration: "0", status: "active",
             title: null, createdAt: 0, updatedAt: 0,
           }
         : null,
       getConversation: () => null,
     },
-    cron: { list: missing, get: missing, upsert: missing, remove: missing, runNow: missing, onReconciled: missing },
     children: {
-      onSpawned: (handler) => { spawned.add(handler); return () => { spawned.delete(handler); }; },
-      onProgress: (handler) => { progress.add(handler); return () => { progress.delete(handler); }; },
-      onEnded: (handler) => { ended.add(handler); return () => { ended.delete(handler); }; },
+      onEvent: (handler) => { childListeners.add(handler); return () => { childListeners.delete(handler); }; },
       setCardMessageId: (id, ts) => { cardIds.set(id, ts); },
     },
     commitIngress(input) {
       controls.beforeCommit(input);
       const accepted = !committed.has(input.eventKey);
-      if (accepted) committed.set(input.eventKey, input);
+      if (accepted) {
+        committed.set(input.eventKey, input);
+        receipts.set(input.eventKey, `receipt-${committed.size}`);
+      }
       log.push(accepted ? "commit" : "duplicate");
-      return { accepted, sessionId: `session:${input.sessionKey}`, conversationId: "conversation" };
+      return { accepted, sessionId: `session:${input.sessionKey}`, conversationId: "conversation", eventId: receipts.get(input.eventKey) };
     },
-    ingestHistoricalEvent: missing,
     async dispatchTurn(input) {
       log.push("dispatch");
       dispatches.push(input);
@@ -140,27 +140,29 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     },
     isSessionRunning: (id) => running.has(id),
     async steerSession(id, text) { steers.push([id, text]); return controls.steer(text); },
-    abortSession: missing, executeTool: missing, listTools: missing, deliverToMedium: missing,
+    abortSession: missing, executeTool: missing, listTools: missing,
     recordOutboundIntent: (intent) => { intents.push(intent); log.push(`intent:${intent.status}`); },
-    onConfigReload: () => noop, onMessageCommitted: missing, onTurnEnded: missing,
   };
   const registered: OodaMedium[] = [];
   const tools = new Map<string, OodaTool>();
   const setup = Promise.resolve(plugin.register({
     host, registerMedium: (medium) => registered.push(medium), registerTool: (tool) => tools.set(tool.name, tool),
-    registerTools: missing, registerRunner: missing, registerWakeContributor: missing, registerObserver: missing, registerService: missing,
+    registerRunner: missing, registerWakeContributor: missing, registerObservationSink: missing, registerService: missing,
   }));
   t.after(async () => { await setup; await registered[0]?.stop(); });
 
   function emit(payload = event(), failAck = false) {
     assert.ok(socket);
+    const acked = gate();
     socket.emit(payload.type, {
       event: payload,
       async ack() {
         log.push("ack");
+        acked.resolve();
         if (failAck) throw new Error("socket closed");
       },
     });
+    return acked.promise;
   }
   function tool(name: string, params: Record<string, unknown>, input = dispatches[0]) {
     const ctx: ToolCallContext = {
@@ -173,7 +175,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     return registeredTool.execute(params, ctx);
   }
   return {
-    host, log, warnings, controls, committed, dispatches, steers, intents, calls, messages, cardIds, spawned, progress, ended,
+    host, log, warnings, controls, committed, receipts, dispatches, steers, intents, calls, messages, cardIds, childListeners,
     emit, tool, get medium() { return registered[0]; }, get connects() { return connects; }, get disconnects() { return disconnects; },
     async start() { await setup; assert.equal(registered[0].id, "slack"); await registered[0].start(); log.length = 0; },
     async reload(next: Record<string, unknown>) {
@@ -192,6 +194,7 @@ test("Socket Mode commits before ACK and dispatches once across message/app_ment
   assert.deepEqual(f.log, ["commit", "ack", "dispatch", "duplicate", "ack"]);
   assert.equal(f.dispatches[0].prompt, "hello");
   assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:1725550000.000001");
+  assert.equal(f.dispatches[0].ingressEventId, f.receipts.get("slack:C123:1725550000.000001"));
 });
 
 test("commit failure leaves Slack unacknowledged; ACK failure after commit does not strand a turn", async (t) => {
@@ -227,7 +230,7 @@ test("classifies a deterministic DM, channel or group route; per-channel mode ov
     const route = classifySlackEvent(event("2.1", { channel, thread_ts: originalThread }), cfg, "UBOT");
     assert.ok(route);
     assert.equal(route.principal.chatType, type);
-    assert.equal(route.principal.threadTs, expectedThread);
+    assert.equal(route.principal.threadId, expectedThread);
     assert.equal(route.firstReplyOnly, first);
     assert.equal(route.sessionKey, `slack:${type === "direct" ? "dm" : "channel"}:${channel}${expectedThread ? `:thread:${expectedThread}` : ""}`);
   }
@@ -343,6 +346,32 @@ test("steer uses the committed session ID; false and followup queue without star
   assert.equal(f.warnings.length, 0);
 });
 
+test("another sender in the same thread queues a turn under their own principal instead of live steering", async (t) => {
+  const f = fixture(t, { queueMode: "steer" });
+  const hold = gate();
+  f.controls.steer = () => true;
+  f.controls.dispatch = async (input) => {
+    if (input.prompt === "hold") await hold.promise;
+    return done(input);
+  };
+  await f.start();
+  try {
+    f.emit(event("1.0", { text: "hold" }));
+    await until(() => f.dispatches.length === 1);
+    f.emit(event("2.0", { user: "U456", text: "my own question", thread_ts: "1.0" }));
+    await until(() => f.log.filter((entry) => entry === "ack").length === 2);
+    assert.equal(f.dispatches.length, 1);
+    assert.deepEqual(f.steers, []);
+  } finally {
+    hold.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual(f.dispatches.map(({ principal, prompt }) => [principal.userId, prompt]), [
+    ["U123", "hold"], ["U456", "my own question"],
+  ]);
+  assert.equal(f.dispatches[1].sessionId, f.dispatches[0].sessionId);
+});
+
 test("mrkdwn converts prose and leaves inline, fenced and unfinished code byte-for-byte", () => {
   const markdown = "## Hello `**x**`\n[docs](https://example.com/a(b)) and ~~old~~\n```js\n**code**\n```\n**done**\n~~~\n## code\n";
   assert.equal(markdownToSlack(markdown), "*Hello `**x**`*\n<https://example.com/a(b)|docs> and ~old~\n```js\n**code**\n```\n*done*\n~~~\n## code\n");
@@ -396,7 +425,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     before, f.intents.find((intent) => intent.operationId === before.operationId && intent.status === "committed"),
   ] as const)) {
     assert.equal(after?.sessionId, f.dispatches[0].sessionId);
-    assert.equal(after?.target.threadTs, before.target.threadTs);
+    assert.equal(after?.target.threadId, before.target.threadId);
     assert.equal(typeof after?.platformReceipt?.messageId, "string");
   }
   assert.equal(f.intents.at(-1)?.runId, "run-1");
@@ -429,14 +458,15 @@ test("subagent lifecycle serializes Block Kit updates onto a single persisted ca
   await f.start();
   const child: ChildRunInfo = {
     runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
-    runner: "fixture", model: null, status: "running", medium: "slack", channelId: "C123", threadTs: "1.0",
+    runner: "fixture", model: null, status: "running", medium: "slack", channelId: "C123", threadId: "1.0",
     cardMessageId: null, startedAt: 1, endedAt: null, resultText: null, error: null,
   };
-  await Promise.all([
-    ...[...f.spawned].map((cb) => cb(child)),
-    ...[...f.progress].map((cb) => cb({ runId: child.runId, childSessionId: "child", parentSessionId: "parent", toolName: "search", statusText: "Looking" })),
-    ...[...f.ended].map((cb) => cb({ ...child, status: "completed", endedAt: 2, resultText: "Found it" })),
-  ]);
+  const events: ChildLifecycleEvent[] = [
+    { type: "spawned", child },
+    { type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, toolName: "search", statusText: "Looking" },
+    { type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } },
+  ];
+  await Promise.all(events.flatMap((event) => [...f.childListeners].map((listener) => listener(event))));
   const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
   assert.deepEqual(writes.map(({ method }) => method), ["chat.postMessage", "chat.update", "chat.update"]);
   const cardTs = f.cardIds.get(child.runId);
@@ -452,7 +482,7 @@ test("subagent lifecycle serializes Block Kit updates onto a single persisted ca
   assert.equal(f.intents.at(-1)?.sessionId, "parent");
   assert.equal(f.intents.at(-1)?.runId, "child-run");
   await f.medium.stop();
-  assert.equal(f.spawned.size + f.progress.size + f.ended.size, 0);
+  assert.equal(f.childListeners.size, 0);
 });
 
 test("registered tools route Slack actions, transfer files, and maintain a Block Kit progress card", async (t) => {
@@ -474,7 +504,7 @@ test("registered tools route Slack actions, transfer files, and maintain a Block
   const send = f.calls.find(({ method }) => method === "chat.postMessage");
   assert.equal(send?.args.thread_ts, "1.0");
   assert.equal(send?.args.text, "*ready*");
-  assert.deepEqual((await call("read", { threadTs: "1.0" })).details?.messages, [{ text: "thread" }]);
+  assert.deepEqual((await call("read", { threadId: "1.0" })).details?.messages, [{ text: "thread" }]);
   assert.deepEqual((await call("read", { limit: 2 })).details?.messages, [{ text: "history" }]);
   await call("react", { ts, emoji: ":eyes:" });
   assert.deepEqual((await call("reactions", { ts })).details?.message, { reactions: [{ name: "eyes" }] });
@@ -511,14 +541,55 @@ test("credential reload disconnects the old socket and delivers with the new acc
   assert.equal(f.messages.get(posted.messageId), "**unconverted**");
 });
 
+test("medium delivery posts native Block Kit arrays and envelopes to the SDK thread target", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const target = { channelId: "C123", threadId: "1.0" };
+  const blocks = [{ type: "section", text: { type: "plain_text", text: "Native content" } }];
+  for (const native of [blocks, { blocks }]) {
+    const delivery = await f.medium.deliver(target, "", { native });
+    assert.ok(delivery.messageId);
+    assert.equal(f.messages.get(delivery.messageId), "Slack message");
+    assert.equal(f.calls.at(-1)?.args.thread_ts, target.threadId);
+    assert.deepEqual(f.calls.at(-1)?.args.blocks, blocks);
+  }
+});
+
+test("an untagged follow-up waits for its tagged root to finish enrichment and commit", async (t) => {
+  const f = fixture(t, { requireMention: true, labelSenders: true });
+  const enrichRoot = gate();
+  f.controls.slack = async (method, args) => {
+    if (method === "users.info" && args.user === "U123") await enrichRoot.promise;
+    return undefined;
+  };
+  await f.start();
+  try {
+    f.emit(event("1.0", { type: "app_mention", text: "<@UBOT> start thread" }));
+    await until(() => f.log.includes("users.info"));
+    f.emit(event("2.0", { user: "U456", thread_ts: "1.0", text: "untagged follow-up" }));
+    await delay(0);
+    assert.equal(f.committed.size, 0);
+    assert.ok(!f.log.includes("ack"), "the untagged reply was ACKed before the root committed");
+  } finally {
+    enrichRoot.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual([...f.committed.values()].map(({ displayText }) => displayText), ["start thread", "untagged follow-up"]);
+  assert.equal(f.log.filter((entry) => entry === "ack").length, 2);
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.dispatches[1].sessionId, f.dispatches[0].sessionId);
+});
+
 test("participating thread wakes without re-tagging and NO_REPLY stays completely quiet without flashing", async (t) => {
   const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true, streamEdits: true, streamThrottleMs: 1, ackReaction: "eyes" });
   f.controls.dispatch = async (input) => {
     if (input.prompt.includes("ignore this banter")) {
-      input.onEvent?.({ type: "delta", text: "NO_" });
+      const wrapped = input.prompt.includes("wrapped");
+      input.onEvent?.({ type: "delta", text: wrapped ? "`NO_" : "NO_" });
       await delay(10);
-      input.onEvent?.({ type: "delta", text: "REPLY" });
-      return done(input, "NO_REPLY");
+      input.onEvent?.({ type: "delta", text: wrapped ? "REPLY`" : "REPLY" });
+      await delay(10);
+      return done(input, wrapped ? "`NO_REPLY`" : "NO_REPLY");
     }
     return done(input, "answered");
   };
@@ -532,15 +603,18 @@ test("participating thread wakes without re-tagging and NO_REPLY stays completel
   assert.equal(f.dispatches.length, 1);
   assert.doesNotMatch(f.dispatches[0].prompt, /NO_REPLY/);
   // 3. Untagged follow-up in that thread wakes automatically and suppresses NO_REPLY without posting a draft
-  const postsBefore = f.calls.filter((c) => c.method === "chat.postMessage").length;
-  await f.emit(event("10.3", { thread_ts: "10.2", text: "ignore this banter" }));
-  await until(() => f.dispatches.length === 2);
-  await delay(20);
-  assert.match(f.dispatches[1].prompt, /NO_REPLY/);
-  assert.equal(f.calls.filter((c) => c.method === "chat.postMessage").length, postsBefore);
+  const chatWrites = () => f.calls.filter(({ method }) => method.startsWith("chat.")).length;
+  for (const [index, form] of ["plain", "wrapped"].entries()) {
+    const writesBefore = chatWrites();
+    const ts = `10.${3 + index}`;
+    await f.emit(event(ts, { thread_ts: "10.2", text: `ignore this banter (${form})` }));
+    await until(() => f.calls.some(({ method, args }) => method === "reactions.remove" && args.timestamp === ts));
+    assert.match(f.dispatches[1 + index].prompt, /NO_REPLY/);
+    assert.equal(chatWrites(), writesBefore, `${form} NO_REPLY must not flash a draft`);
+  }
   // 4. Disabling wakeOnParticipatingThread requires mention again
   await f.reload({ requireMention: true, wakeOnParticipatingThread: false });
-  await f.emit(event("10.4", { thread_ts: "10.2", text: "another untagged reply" }));
-  await delay(15);
-  assert.equal(f.dispatches.length, 2);
+  await f.emit(event("10.5", { thread_ts: "10.2", text: "another untagged reply" }));
+  await f.medium.stop();
+  assert.equal(f.dispatches.length, 3);
 });

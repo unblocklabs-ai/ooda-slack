@@ -21,9 +21,9 @@ export interface SlackInboundEvent {
   files?: SlackFile[];
 }
 
-export function slackSessionKey(chatType: SlackChatType, channel: string, threadTs?: string | null): string {
+export function slackSessionKey(chatType: SlackChatType, channel: string, threadId?: string | null): string {
   const base = `slack:${chatType === "direct" ? "dm" : "channel"}:${channel}`;
-  return threadTs ? `${base}:thread:${threadTs}` : base;
+  return threadId ? `${base}:thread:${threadId}` : base;
 }
 
 function allows(entries: string[], userId: string): boolean {
@@ -38,6 +38,14 @@ export function classifySlackEvent(
   botId?: string,
   hasThreadSession?: (sessionKey: string) => boolean,
 ) {
+  const route = routeSlackEvent(event, cfg, botUserId, botId);
+  if (!route) return null;
+  const { requiresParticipatingThread, ...inbound } = route;
+  const participatingThread = Boolean(event.thread_ts && hasThreadSession?.(inbound.sessionKey));
+  return requiresParticipatingThread && !participatingThread ? null : { ...inbound, participatingThread };
+}
+
+export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
   if (event.type !== "message" && event.type !== "app_mention") return null;
   const userId = event.user || event.bot_id;
   if (!event.channel || !event.ts || !userId || event.user === botUserId || (event.bot_id && event.bot_id === botId)) return null;
@@ -62,16 +70,15 @@ export function classifySlackEvent(
   const text = event.text ?? "";
   const mentioned = event.type === "app_mention" || text.includes(mention);
   const mode: ReplyToMode = rule?.replyToMode ?? defaults?.replyToMode ?? cfg.replyToModeByChatType[chatType] ?? cfg.replyToMode;
-  const threadTs = event.thread_ts || (mode === "off" ? undefined : event.ts);
-  const sessionKey = slackSessionKey(chatType, event.channel, threadTs);
-  const participatingThread = Boolean(event.thread_ts && hasThreadSession?.(sessionKey));
-
+  const threadId = event.thread_ts || (mode === "off" ? undefined : event.ts);
+  const sessionKey = slackSessionKey(chatType, event.channel, threadId);
   const requireMention = chatType === "direct"
     ? false
     : (rule?.requireMention ?? defaults?.requireMention ?? cfg.requireMention);
   const wakeOnParticipatingThread =
     rule?.wakeOnParticipatingThread ?? defaults?.wakeOnParticipatingThread ?? cfg.wakeOnParticipatingThread;
-  if (requireMention && !mentioned && !(wakeOnParticipatingThread && participatingThread)) return null;
+  const requiresParticipatingThread = requireMention && !mentioned;
+  if (requiresParticipatingThread && (!event.thread_ts || !wakeOnParticipatingThread)) return null;
 
   const prompt = text.replaceAll(` ${mention} `, " ").replaceAll(mention, "").trim();
   if (!prompt && !event.files?.length) return null;
@@ -82,11 +89,11 @@ export function classifySlackEvent(
 
   const principal: Principal = {
     medium: "slack", accountId: cfg.accountId, userId, channelId: event.channel, messageId: event.ts,
-    threadTs, chatType, trustTier: "external_untrusted", isBot,
+    threadId, chatType, isBot,
   };
   return {
     sessionKey, principal, prompt,
     firstReplyOnly: mode === "first" && !event.thread_ts,
-    mentioned, participatingThread, allowSilentReply,
+    mentioned, requiresParticipatingThread, allowSilentReply,
   };
 }

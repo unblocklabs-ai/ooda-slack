@@ -45,8 +45,8 @@ export class SlackReply {
   }
 
   private looksLikeSilentPrefix(text: string): boolean {
-    const trimmed = text.trim().replace(/^`+/, "");
-    return trimmed.length === 0 || "NO_REPLY".startsWith(trimmed);
+    const trimmed = text.trim().replace(/^`+|`+$/g, "");
+    return "NO_REPLY".startsWith(trimmed);
   }
 
   onEvent(event: TurnEvent): void {

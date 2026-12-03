@@ -5,10 +5,10 @@ import type { SlackAdapter } from "./adapter.js";
 import type { SlackFile } from "./classify.js";
 import { expandHome } from "./config.js";
 import { downloadSlackFile } from "./files.js";
-import { boundedText, MAX_TEXT, plainSection, slackBlocks } from "./outbound.js";
+import { boundedText, MAX_TEXT, plainSection, slackBlocks, type SlackBlocks } from "./outbound.js";
 
 const string: JsonSchemaObject = { type: "string" };
-const addressing = { channel: string, target: string, threadTs: string, ts: string };
+const addressing = { channel: string, target: string, threadId: string, ts: string };
 
 function schema(actions: string[], properties: Record<string, JsonSchemaObject>): JsonSchemaObject {
   return {
@@ -25,6 +25,10 @@ function optionalString(params: Record<string, unknown>, key: string): string | 
 function required(value: string | undefined, field: string): string {
   if (!value) throw new Error(`${field} is required`);
   return value;
+}
+
+function textOrBlocks(text: string | undefined, blocks: SlackBlocks | undefined): string {
+  return required(text ?? (blocks?.length ? "Slack message" : undefined), "text or blocks");
 }
 
 function optionalLimit(value: unknown): number | undefined {
@@ -47,16 +51,16 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
     const conversation = ctx.principal.medium === "slack" && ctx.principal.channelId
       ? null : adapter.host.transcripts.getConversation(ctx.conversationId);
     const current = conversation?.medium === "slack"
-      ? { channelId: conversation.nativeChannelId, threadTs: conversation.threadId, accountId: conversation.accountId }
+      ? { channelId: conversation.nativeChannelId, threadId: conversation.threadId, accountId: conversation.accountId }
       : ctx.principal.medium === "slack" ? ctx.principal : {};
     const channelId = (optionalString(params, "channel") ?? optionalString(params, "target"))
       ?.replace(/^<#([^>|]+)(?:\|[^>]+)?>$/, "$1") ?? current.channelId ?? undefined;
-    const explicitThread = optionalString(params, "threadTs");
+    const explicitThread = optionalString(params, "threadId");
     return {
       explicitThread, channelId,
       target: () => ({
         channelId: required(channelId, "channel or target"),
-        threadTs: explicitThread ?? (channelId === current.channelId ? current.threadTs : undefined),
+        threadId: explicitThread ?? (channelId === current.channelId ? current.threadId : undefined),
         accountId: current.accountId,
       }),
     };
@@ -86,7 +90,7 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
       switch (params.action) {
         case "send": {
           const body = blocks();
-          const text = required(get("text") ?? (body?.length ? "Slack message" : undefined), "text or blocks");
+          const text = textOrBlocks(get("text"), body);
           const target = adapter.replyTarget(route.target(), ctx, route.explicitThread);
           const posts = await adapter.send(target, text, body, ctx);
           return jsonResult({ ...posts[0], messageIds: posts.map((post) => post.ts) });
@@ -128,13 +132,12 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
             initial_comment: get("text"),
           };
           return apiResult(await adapter.write(ctx, target, "upload", () => web.files.uploadV2(
-            target.threadTs ? { ...upload, thread_ts: target.threadTs } : upload,
+            target.threadId ? { ...upload, thread_ts: target.threadId } : upload,
           )));
         }
         case "edit": {
           const body = blocks();
-          const text = get("text") ?? (body?.length ? "Slack message" : undefined);
-          return apiResult(await adapter.update(route.target(), ts(), required(text, "text or blocks"), body, ctx));
+          return apiResult(await adapter.update(route.target(), ts(), textOrBlocks(get("text"), body), body, ctx));
         }
         case "delete": {
           const target = route.target();
