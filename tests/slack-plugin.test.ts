@@ -33,6 +33,10 @@ function gate() {
   return Promise.withResolvers<void>();
 }
 
+function slackPlatformError(error: string) {
+  return Object.assign(new Error(`An API error occurred: ${error}`), { code: ErrorCode.PlatformError, data: { ok: false, error } });
+}
+
 function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   const log: string[] = [];
   const warnings: string[] = [];
@@ -592,14 +596,18 @@ test("silent turns are nudged in the active session, and noReply clears a stream
   assert.equal(f.steers.length, 1);
 });
 
-test("subagent lifecycle serializes Block Kit updates onto a single persisted card", async (t) => {
-  const f = fixture(t, { subagentCards: true });
-  await f.start();
-  const child: ChildRunInfo = {
+function researchChild(): ChildRunInfo {
+  return {
     runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
     runner: "fixture", model: null, status: "running", medium: "slack", channelId: "C123", threadId: "1.0",
     cardMessageId: null, startedAt: 1, endedAt: null, resultText: null, error: null,
   };
+}
+
+test("subagent lifecycle serializes Block Kit updates onto a single persisted card", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  await f.start();
+  const child = researchChild();
   const events: ChildLifecycleEvent[] = [
     { type: "spawned", child },
     { type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, toolName: "search", statusText: "Looking" },
@@ -637,11 +645,7 @@ test("subagent lifecycle serializes Block Kit updates onto a single persisted ca
 
 test("subagent lifecycle does not recreate a card Slack may have accepted", async (t) => {
   const f = fixture(t, { subagentCards: true });
-  const child: ChildRunInfo = {
-    runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
-    runner: "fixture", model: null, status: "running", medium: "slack", channelId: "C123", threadId: "1.0",
-    cardMessageId: null, startedAt: 1, endedAt: null, resultText: null, error: null,
-  };
+  const child = researchChild();
   f.controls.slack = async (method, args) => {
     if (method !== "chat.postMessage" || f.messages.size) return;
     f.messages.set("accepted-before-disconnect", String(args.text));
@@ -655,6 +659,27 @@ test("subagent lifecycle does not recreate a card Slack may have accepted", asyn
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), ["chat.postMessage"]);
   assert.deepEqual([...f.messages.values()], ["Research — running"]);
   assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "unknown"]);
+});
+
+test("Slack invalid_blocks falls back from task_card to section for the rest of the child card lifecycle", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const child = researchChild();
+  const blockType = (args: Record<string, unknown>) => {
+    const first: unknown = Array.isArray(args.blocks) ? args.blocks[0] : undefined;
+    return first && typeof first === "object" && "type" in first ? first.type : undefined;
+  };
+  f.controls.slack = async (method, args) => {
+    if (method.startsWith("chat.") && blockType(args) === "task_card") throw slackPlatformError("invalid_blocks");
+  };
+  await f.start();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await publish({ type: "spawned", child });
+  await publish({ type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } });
+
+  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method, args }) => [method, blockType(args)]), [
+    ["chat.postMessage", "task_card"], ["chat.postMessage", "section"], ["chat.update", "section"],
+  ]);
+  assert.deepEqual([...f.messages], [[f.cardIds.get(child.runId), "Research — completed\nFound it"]]);
 });
 
 test("single-post 429 retries wait for Slack and share one outbound intent", async (t) => {
@@ -767,15 +792,136 @@ test("credential reload disconnects the old socket and delivers with the new acc
   assert.equal(f.messages.get(posted.messageId), "**unconverted**");
 });
 
-test("medium delivery resolves user targets to DM channels and reuses the mapping", async (t) => {
+test("multi-chunk delivery keeps its original write token and outbound account across reload", async (t) => {
+  const f = fixture(t, { formatMrkdwn: false });
+  const firstPost = gate();
+  f.controls.slack = async (method) => {
+    if (method === "chat.postMessage" && !f.messages.size) await firstPost.promise;
+  };
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const body = "x".repeat(4000);
+  const delivery = f.medium.deliver({ channelId: "C123", threadId: "1.0" }, body);
+  try {
+    await until(() => f.calls.some(({ method }) => method === "chat.postMessage"));
+    await f.reload({ botToken: "xoxb-other", accountId: "replacement" });
+  } finally {
+    firstPost.resolve();
+  }
+  await delivery;
+
+  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ token }) => token), [config.botToken, config.botToken]);
+  assert.deepEqual(f.intents.filter(({ status }) => status === "committed").map(({ target }) => target.accountId), ["default", "default"]);
+  assert.equal([...f.messages.values()].join(""), body);
+});
+
+test("concurrent bare and prefixed Slack user targets share one DM open per user", async (t) => {
+  const f = fixture(t);
+  const opening = gate();
+  f.controls.slack = async (method, args) => {
+    if (method === "conversations.open") {
+      await opening.promise;
+      return { ok: true, channel: { id: `D${args.users}` } };
+    }
+  };
+  await f.start();
+  const deliveries = Promise.all(["user:U123", "U123", "W456", "  UsEr: W456  "].map((channelId) => f.medium.deliver({ channelId }, "hi")));
+  try {
+    await until(() => f.calls.filter(({ method }) => method === "conversations.open").length >= 2);
+    assert.ok(!f.calls.some(({ method }) => method === "chat.postMessage"));
+  } finally {
+    opening.resolve();
+  }
+  await deliveries;
+  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.open").map(({ args }) => args.users), ["U123", "W456"]);
+  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => args.channel).sort(),
+    ["DU123", "DU123", "DW456", "DW456"]);
+});
+
+test("a stale DM mapping is dropped after Slack rejects the post, and the next delivery reopens it", async (t) => {
   const f = fixture(t);
   await f.start();
-  for (const channelId of ["user:U123", "U123", "  UsEr: U123  "]) {
-    await f.medium.deliver({ channelId }, "hi");
+  for (const [index, code] of ["channel_not_found", "not_in_channel", "is_archived"].entries()) {
+    const target = { channelId: `U${index}` };
+    const staleChannel = `DOLD${index}`;
+    const freshChannel = `DNEW${index}`;
+    let stale = false;
+    f.controls.slack = async (method, args) => {
+      if (method === "conversations.open") return { ok: true, channel: { id: stale ? freshChannel : staleChannel } };
+      if (method === "chat.postMessage" && stale && args.channel === staleChannel) throw slackPlatformError(code);
+    };
+    const since = f.calls.length;
+    await f.medium.deliver(target, "before");
+    stale = true;
+    await assert.rejects(f.medium.deliver(target, "rejected"), { message: `An API error occurred: ${code}` });
+    await f.medium.deliver(target, "after");
+    assert.deepEqual(f.calls.slice(since).map(({ method, args }) => [method, args.channel ?? args.users]), [
+      ["conversations.open", target.channelId], ["chat.postMessage", staleChannel], ["chat.postMessage", staleChannel],
+      ["conversations.open", target.channelId], ["chat.postMessage", freshChannel],
+    ]);
   }
-  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.open").map(({ args }) => args.users), ["U123"]);
+});
+
+test("a timed-out DM open does not poison a later retry, even if Slack responds late", async (t) => {
+  const f = fixture(t, { dmOpenTimeoutMs: 20 });
+  const late = gate();
+  f.controls.slack = async (method) => {
+    if (method === "conversations.open") {
+      await late.promise;
+      return { ok: true, channel: { id: "DLATE" } };
+    }
+  };
+  await f.start();
+  const target = { channelId: "U123" };
+  let outcome: { error?: unknown } | undefined;
+  void f.medium.deliver(target, "too late").then(() => { outcome = {}; }, (error: unknown) => { outcome = { error }; });
+  try {
+    await until(() => outcome);
+    assert.match(String(outcome?.error), /timeout/i);
+    assert.ok(!f.calls.some(({ method }) => method === "chat.postMessage"));
+    f.controls.slack = async () => undefined;
+    await f.medium.deliver(target, "retry");
+  } finally {
+    late.resolve();
+  }
+  await f.medium.deliver(target, "reuse");
+  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.open").map(({ args }) => args.users), ["U123", "U123"]);
   assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.channel, args.text]),
-    [["D123", "hi"], ["D123", "hi"], ["D123", "hi"]]);
+    [["D123", "retry"], ["D123", "reuse"]]);
+});
+
+test("shutdown rejects an open with no deadline and restart reopens the DM", async (t) => {
+  const f = fixture(t, { dmOpenTimeoutMs: 0 });
+  const pending = gate();
+  f.controls.slack = async (method) => { if (method === "conversations.open") await pending.promise; };
+  let deliveryError: unknown;
+  f.controls.dispatch = async (input) => {
+    try {
+      await f.medium.deliver({ channelId: "user:W123" }, "interrupted");
+    } catch (error) {
+      deliveryError = error;
+    }
+    return done(input);
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.calls.some(({ method }) => method === "conversations.open"));
+    let stopped = false;
+    const stop = f.medium.stop().then(() => { stopped = true; });
+    await until(() => stopped);
+    await stop;
+    assert.match(String(deliveryError), /stopped/i);
+    assert.ok(!f.calls.some(({ method }) => method === "chat.postMessage"));
+    f.controls.slack = async () => undefined;
+    await f.start();
+    await f.medium.deliver({ channelId: "W123" }, "after restart");
+    assert.equal(f.calls.at(-1)?.args.channel, "D123");
+    assert.equal(f.calls.filter(({ method }) => method === "conversations.open").length, 2);
+  } finally {
+    pending.resolve();
+  }
 });
 
 test("medium delivery accepts a bare user ID and retries a failed DM resolution", async (t) => {

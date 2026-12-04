@@ -38,6 +38,7 @@ export interface SlackConfig {
   allowBots: boolean;
   labelSenders: boolean;
   enrichmentTimeoutMs: number;
+  dmOpenTimeoutMs: number;
   initialHistoryLimit: number;
   rateLimitMaxWaitMs: number;
   streamEdits: boolean;
@@ -78,6 +79,15 @@ function nonnegativeInteger(value: unknown): number | undefined {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+function timeoutMs(value: unknown, fallback: number, field: string): number {
+  const delay = nonnegativeInteger(value ?? fallback);
+  // Node timers cannot represent delays greater than the signed 32-bit millisecond limit.
+  if (delay === undefined || delay > 2_147_483_647) {
+    throw new RangeError(`Slack ${field} must be a nonnegative integer within the Node timer range`);
+  }
+  return delay;
+}
+
 export function expandHome(value: string): string {
   return value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
 }
@@ -87,12 +97,6 @@ const policies = ["open", "allowlist", "disabled"] as const;
 
 export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: string): SlackConfig {
   const chatTypes = record(raw.replyToModeByChatType);
-  const enrichmentTimeoutMs = raw.enrichmentTimeoutMs ?? 10_000;
-  // Node timers cannot represent delays greater than the signed 32-bit millisecond limit.
-  if (typeof enrichmentTimeoutMs !== "number" || !Number.isInteger(enrichmentTimeoutMs)
-    || enrichmentTimeoutMs < 0 || enrichmentTimeoutMs > 2_147_483_647) {
-    throw new RangeError("Slack enrichmentTimeoutMs must be a nonnegative integer within the Node timer range");
-  }
   return {
     appToken: string(raw.appToken) ?? "",
     botToken: string(raw.botToken) ?? "",
@@ -129,7 +133,8 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     queueMode: choice(raw.queueMode, ["steer", "followup"]) ?? "steer",
     allowBots: boolean(raw.allowBots) ?? false,
     labelSenders: boolean(raw.labelSenders) ?? false,
-    enrichmentTimeoutMs,
+    enrichmentTimeoutMs: timeoutMs(raw.enrichmentTimeoutMs, 10_000, "enrichmentTimeoutMs"),
+    dmOpenTimeoutMs: timeoutMs(raw.dmOpenTimeoutMs, 15_000, "dmOpenTimeoutMs"),
     initialHistoryLimit: nonnegativeInteger(raw.initialHistoryLimit) ?? 0,
     rateLimitMaxWaitMs: interval(raw.rateLimitMaxWaitMs, 10_000, 2_147_483_647),
     streamEdits: boolean(raw.streamEdits) ?? true,

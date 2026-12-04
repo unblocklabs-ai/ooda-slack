@@ -24,3 +24,5 @@ Ingress commits through the host before ACK. On startup, an SDK 1.1 host can pro
 Set `userToken` to use a separate token for conversation history, thread replies, member lookups, and reaction reads. Writes still use `botToken` unless you explicitly set `userTokenReadOnly: false`.
 
 `rateLimitMaxWaitMs` defaults to 10,000 (0 disables retries). A single `chat.postMessage` makes at most three attempts and retries only on a confirmed rate limit within the total wait budget. If Slack may have accepted a message, do not resend it.
+
+`dmOpenTimeoutMs` defaults to 15,000. Set it to `0` to disable the deadline; stopping the adapter still cancels pending DM opens.

@@ -14,6 +14,7 @@ import { SlackMessageSlot } from "./slot.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
+const STALE_DM_ERRORS = new Set(["channel_not_found", "not_in_channel", "is_archived"]);
 
 function writeToken(cfg: SlackConfig): string {
   return cfg.userTokenReadOnly === false ? cfg.userToken ?? cfg.botToken : cfg.botToken;
@@ -21,6 +22,16 @@ function writeToken(cfg: SlackConfig): string {
 
 function enrichmentSignal(cfg: SlackConfig): AbortSignal {
   return cfg.enrichmentTimeoutMs ? AbortSignal.timeout(cfg.enrichmentTimeoutMs) : new AbortController().signal;
+}
+
+function deliveryAddress(raw: string): { userId: string } | { channelId: string } {
+  const id = raw.trim();
+  const prefix = /^(user|channel):/i.exec(id)?.[1].toLowerCase();
+  const address = prefix ? id.slice(prefix.length + 1).trim() : id;
+  if (prefix !== "channel" && /^[UW][A-Z0-9]+$/.test(address)) return { userId: address };
+  if (prefix === "user") throw new Error("Invalid Slack user ID");
+  if (!address) throw new Error("Slack channel ID is required");
+  return { channelId: address };
 }
 
 async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
@@ -63,6 +74,7 @@ interface ChildCard {
 }
 
 type SocketEnvelope = { ack: () => Promise<void>; event: SlackInboundEvent };
+type Posting = { postWeb: WebClient; cfg: SlackConfig };
 
 export class SlackAdapter implements OodaMedium {
   readonly id = "slack";
@@ -77,6 +89,7 @@ export class SlackAdapter implements OodaMedium {
   private readonly pending = new Set<Promise<void>>();
   private readonly senderNames = new Map<string, Promise<string>>();
   private dmChannels = new Map<string, Promise<string>>();
+  private dmShutdown = new AbortController();
   private readonly enriching = new Map<string, { users: number; result?: ReturnType<SlackAdapter["enrich"]> }>();
   private readonly lifecycle = new SerialByKey();
   private readonly ingress = new SerialByKey();
@@ -114,6 +127,7 @@ export class SlackAdapter implements OodaMedium {
     const auth = await this.web.auth.test();
     if (!auth.ok || !auth.user_id) throw new Error("Slack auth.test did not return the bot user ID");
     const socket = new SocketModeClient({ appToken: this.cfg.appToken });
+    if (this.dmShutdown.signal.aborted) this.dmShutdown = new AbortController();
     this.bot = { userId: auth.user_id, botId: auth.bot_id };
     this.socket = socket;
     socket.on("message", this.onSocketEvent);
@@ -143,7 +157,9 @@ export class SlackAdapter implements OodaMedium {
     }
   }
 
-  private async disconnect(): Promise<void> {
+  private async disconnect(dmAbortReason = "Slack adapter stopped while opening a DM"): Promise<void> {
+    this.dmShutdown.abort(new Error(dmAbortReason));
+    this.dmChannels = new Map();
     const socket = this.socket;
     if (!socket) return;
     this.bot = undefined;
@@ -169,7 +185,7 @@ export class SlackAdapter implements OodaMedium {
         || next.accountId !== previous.accountId;
       if (credentialsChanged && (!next.appToken || !next.botToken)) throw new Error("Slack appToken and botToken are required");
       const reconnect = credentialsChanged && Boolean(this.socket);
-      if (reconnect) await this.disconnect();
+      if (reconnect) await this.disconnect("Slack delivery credentials changed while opening a DM");
       const previousWeb = this.web;
       const previousPostWeb = this.postWeb;
       const previousUserWeb = this.userWeb;
@@ -458,18 +474,35 @@ export class SlackAdapter implements OodaMedium {
     };
   }
 
+  private assertAccount(target: MediumDeliveryTarget, accountId = this.cfg.accountId): void {
+    if (target.accountId && target.accountId !== accountId) throw new Error("Slack target belongs to a different account");
+  }
+
+  private posting(): Posting {
+    return { postWeb: this.postWeb, cfg: this.cfg };
+  }
+
   async write<T extends WebAPICallResult>(
     source: DeliverySource | undefined, target: MediumDeliveryTarget, action: "post" | "update" | "delete" | "upload",
     call: () => Promise<T>, messageId?: string,
   ): Promise<T> {
-    if (target.accountId && target.accountId !== this.cfg.accountId) throw new Error("Slack target belongs to a different account");
-    const result = await writeSlack(this.host, source, { ...target, accountId: this.cfg.accountId }, action, call, messageId);
+    this.assertAccount(target);
+    return this.writeToTarget(source, { ...target, accountId: this.cfg.accountId }, action, call, messageId);
+  }
+
+  private async writeToTarget<T extends WebAPICallResult>(
+    source: DeliverySource | undefined, target: MediumDeliveryTarget, action: "post" | "update" | "delete" | "upload",
+    call: () => Promise<T>, messageId?: string,
+  ): Promise<T> {
+    const result = await writeSlack(this.host, source, target, action, call, messageId);
     if (action !== "delete") for (const onSend of this.presence) onSend(target);
     return result;
   }
 
-  private post(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = this.cfg.rateLimitMaxWaitMs) {
-    return this.write(source, target, "post", () => postSlack(this.postWeb, {
+  private async post(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource,
+    { postWeb, cfg } = this.posting(), maxWaitMs = cfg.rateLimitMaxWaitMs) {
+    this.assertAccount(target, cfg.accountId);
+    return this.writeToTarget(source, { ...target, accountId: cfg.accountId }, "post", () => postSlack(postWeb, {
       channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
     }, maxWaitMs));
   }
@@ -483,50 +516,64 @@ export class SlackAdapter implements OodaMedium {
     return this.writeUpdate(target, ts, formatted, blocks, source);
   }
 
-  async send(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
-    const formatted = this.cfg.formatMrkdwn && !blocks ? markdownToSlack(text) : text;
+  send(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
+    return this.sendChunks(this.posting(), target, text, blocks, source);
+  }
+
+  private async sendChunks(posting: Posting, target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
+    const formatted = posting.cfg.formatMrkdwn && !blocks ? markdownToSlack(text) : text;
     const chunks = splitSlackText(formatted || (blocks?.length ? "Slack message" : ""));
     const posts = [];
-    const maxWaitMs = chunks.length === 1 ? this.cfg.rateLimitMaxWaitMs : 0;
-    for (const [index, chunk] of chunks.entries()) posts.push(await this.post(target, chunk, index === 0 ? blocks : undefined, source, maxWaitMs));
+    const maxWaitMs = chunks.length === 1 ? posting.cfg.rateLimitMaxWaitMs : 0;
+    for (const [index, chunk] of chunks.entries()) posts.push(await this.post(target, chunk, index === 0 ? blocks : undefined, source, posting, maxWaitMs));
     return posts;
   }
 
-  private async deliveryChannel(raw: string): Promise<string> {
-    const id = raw.trim();
-    if (!/^user:/i.test(id) && !/^U[A-Z0-9]+$/.test(id)) {
-      const channel = id.replace(/^channel:/i, "").trim();
-      if (!channel) throw new Error("Slack channel ID is required");
-      return channel;
-    }
+  private async openDm(userId: string, { postWeb, cfg }: Posting, shutdown: AbortSignal): Promise<string> {
+    const signal = cfg.dmOpenTimeoutMs ? AbortSignal.any([shutdown, AbortSignal.timeout(cfg.dmOpenTimeoutMs)]) : shutdown;
+    // conversations.open has no per-call signal. A dedicated client's interceptor cancels the HTTP request as well as the wait.
+    const client = new WebClient(postWeb.token, {
+      retryConfig: { retries: 0 }, rejectRateLimitedCalls: true, requestInterceptor: (request) => ({ ...request, signal }),
+    });
+    const result = await untilAborted(client.conversations.open({ users: userId }), signal);
+    signal.throwIfAborted();
+    const channelId = result?.channel?.id?.trim();
+    if (!result?.ok || !channelId) throw new Error(`Slack returned no DM channel ID for ${userId}`);
+    return channelId;
+  }
 
-    const userId = id.replace(/^user:/i, "").trim();
-    if (!/^[UW][A-Z0-9]+$/.test(userId)) throw new Error("Invalid Slack user ID");
+  private async resolveDelivery(target: MediumDeliveryTarget, posting: Posting) {
+    this.assertAccount(target, posting.cfg.accountId);
+    const address = deliveryAddress(target.channelId);
+    if ("channelId" in address) return { destination: { ...target, channelId: address.channelId } };
+    const { userId } = address;
     const cache = this.dmChannels;
+    const shutdown = this.dmShutdown.signal;
+    shutdown.throwIfAborted();
     let pending = cache.get(userId);
     if (!pending) {
-      pending = this.postWeb.conversations.open({ users: userId }).then(({ ok, channel }) => {
-        const channelId = channel?.id?.trim();
-        if (!ok || !channelId) throw new Error(`Slack returned no DM channel ID for ${userId}`);
-        return channelId;
-      }).catch((error: unknown) => {
+      pending = this.openDm(userId, posting, shutdown).catch((error: unknown) => {
         cache.delete(userId);
         throw error;
       });
       cache.set(userId, pending);
     }
     const channelId = await pending;
+    shutdown.throwIfAborted();
     if (cache !== this.dmChannels) throw new Error("Slack delivery credentials changed while opening a DM");
-    return channelId;
+    return {
+      destination: { ...target, channelId },
+      evictDm: () => { if (cache.get(userId) === pending) cache.delete(userId); },
+    };
   }
 
   async previewDelivery(target: MediumDeliveryTarget): Promise<MediumDeliveryTarget> {
-    if (target.accountId && target.accountId !== this.cfg.accountId) throw new Error("Slack target belongs to a different account");
-    return { ...target, channelId: await this.deliveryChannel(target.channelId) };
+    return (await this.resolveDelivery(target, this.posting())).destination;
   }
 
   async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }> {
-    const destination = await this.previewDelivery(target);
+    const posting = this.posting();
+    const { destination, evictDm } = await this.resolveDelivery(target, posting);
     const { channelId, threadId } = destination;
     const chatType = channelId.startsWith("D") ? "direct" : "channel";
     const key = slackSessionKey(chatType, channelId, threadId);
@@ -535,8 +582,13 @@ export class SlackAdapter implements OodaMedium {
     let blocks: unknown;
     if (Array.isArray(native)) blocks = native;
     else if (native && typeof native === "object" && "blocks" in native) blocks = native.blocks;
-    const [post] = await this.send(destination, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
-    return { messageId: post?.ts };
+    try {
+      const [post] = await this.sendChunks(posting, destination, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
+      return { messageId: post?.ts };
+    } catch (error) {
+      if (evictDm && STALE_DM_ERRORS.has(slackError(error) ?? "")) evictDm();
+      throw error;
+    }
   }
 
   private spawnChild(child: ChildRunInfo): Promise<void> | void {
