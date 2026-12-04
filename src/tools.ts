@@ -79,6 +79,7 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
     }),
     async execute(params, ctx) {
       const web = adapter.webClient;
+      const readWeb = adapter.readWebClient;
       const cfg = adapter.config;
       const get = (key: string) => optionalString(params, key);
       const route = destination(params, ctx);
@@ -98,15 +99,15 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
         case "read": {
           const args = { channel: channel(), limit: optionalLimit(params.limit) };
           return apiResult(route.explicitThread
-            ? await web.conversations.replies({ ...args, ts: route.explicitThread })
-            : await web.conversations.history(args));
+            ? await readWeb.conversations.replies({ ...args, ts: route.explicitThread })
+            : await readWeb.conversations.history(args));
         }
         case "react":
           return apiResult(await web.reactions.add({ channel: channel(), timestamp: ts(), name: required(get("emoji") ?? get("name"), "emoji").replace(/^:|:$/g, "") }));
         case "reactions":
-          return apiResult(await web.reactions.get({ channel: channel(), timestamp: ts() }));
+          return apiResult(await readWeb.reactions.get({ channel: channel(), timestamp: ts() }));
         case "member-info":
-          return apiResult(user ? await web.users.info({ user }) : await web.users.list({ limit: optionalLimit(params.limit) }));
+          return apiResult(user ? await readWeb.users.info({ user }) : await readWeb.users.list({ limit: optionalLimit(params.limit) }));
         case "download-file": {
           const fileId = get("fileId");
           const url = get("url");

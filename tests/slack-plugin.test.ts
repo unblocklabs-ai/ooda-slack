@@ -42,7 +42,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   const running = new Set<string>();
   const steers: [string, string][] = [];
   const intents: Parameters<OodaHostContext["recordOutboundIntent"]>[0][] = [];
-  const calls: { method: string; args: Record<string, unknown>; at: number }[] = [];
+  const calls: { method: string; args: Record<string, unknown>; at: number; token?: string }[] = [];
   const messages = new Map<string, string>();
   const cardIds = new Map<string, string>();
   const childListeners = new Set<(event: ChildLifecycleEvent) => void | Promise<void>>();
@@ -62,8 +62,8 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     return { ok: true };
   });
   t.mock.method(SocketModeClient.prototype, "disconnect", async () => { disconnects++; });
-  t.mock.method(WebClient.prototype, "apiCall", async (method: string, args: Record<string, unknown> = {}) => {
-    calls.push({ method, args, at: Date.now() });
+  t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown> = {}) {
+    calls.push({ method, args, at: Date.now(), token: this.token });
     log.push(method);
     const override = await controls.slack(method, args);
     if (override) return override;
@@ -93,8 +93,8 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
       default: throw new Error(`Unexpected Web API call: ${method}`);
     }
   });
-  t.mock.method(WebClient.prototype, "filesUploadV2", async (args: Record<string, unknown>) => {
-    calls.push({ method: "files.uploadV2", args, at: Date.now() });
+  t.mock.method(WebClient.prototype, "filesUploadV2", async function (this: WebClient, args: Record<string, unknown>) {
+    calls.push({ method: "files.uploadV2", args, at: Date.now(), token: this.token });
     assert.ok((await readFile(String(args.file))).length > 0);
     return { ok: true, files: [{ ok: true, files: [{ id: "NEWFILE" }] }] };
   });
@@ -682,10 +682,10 @@ test("a 429 outside the wait budget fails without retrying early", async (t) => 
   assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed"]);
 });
 
-test("registered tools route Slack actions, transfer files, and maintain a Block Kit progress card", async (t) => {
+test("registered Slack tools use the reloadable user token for reads and the bot token for writes", async (t) => {
   const dir = await mkdtemp(`${stateDir}slack-fixture-`);
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const f = fixture(t, { downloadsDir: dir });
+  const f = fixture(t, { downloadsDir: dir, userToken: "xoxp-reads", userTokenReadOnly: true, labelSenders: true, ackReaction: "eyes" });
   t.mock.method(globalThis, "fetch", async (url: URL, request: RequestInit) => {
     assert.equal(url.href, "https://files.slack.com/a/file.txt");
     assert.deepEqual(request.headers, { Authorization: "Bearer xoxb-fixture" });
@@ -727,6 +727,22 @@ test("registered tools route Slack actions, transfer files, and maintain a Block
   assert.deepEqual(committed.map(({ platformReceipt }) => platformReceipt?.action), ["post", "update", "delete", "upload", "post", "update", "update"]);
   assert.ok(committed.every(({ runId }) => runId === "run-1"));
   assert.equal(new Set(committed.map(({ operationId }) => operationId)).size, committed.length);
+  const readMethods = new Set(["conversations.history", "conversations.replies", "users.info", "users.list", "reactions.get"]);
+  assert.deepEqual(new Set(f.calls.map(({ method }) => method).filter((method) => readMethods.has(method))), readMethods);
+  await until(() => f.calls.some(({ method }) => method === "reactions.remove"));
+  for (const { method, token } of f.calls) {
+    assert.equal(token, readMethods.has(method) ? "xoxp-reads" : config.botToken, method);
+  }
+
+  await f.reload({ userToken: "xoxp-rotated" });
+  await f.emit(event("2.0", { thread_ts: "1.0" }));
+  assert.equal(f.calls.findLast(({ method }) => method === "users.info")?.token, "xoxp-rotated");
+  await call("read");
+  assert.equal(f.calls.findLast(({ method }) => method === "conversations.history")?.token, "xoxp-rotated");
+  await f.reload({ userToken: undefined });
+  await call("read");
+  assert.equal(f.calls.findLast(({ method }) => method === "conversations.history")?.token, config.botToken);
+  assert.equal(f.connects, 1, "rotating only the user token must not reconnect the bot socket");
 });
 
 test("credential reload disconnects the old socket and delivers with the new account", async (t) => {
@@ -778,6 +794,54 @@ test("an untagged follow-up waits for its tagged root to finish enrichment and c
   assert.equal(f.log.filter((entry) => entry === "ack").length, 2);
   assert.equal(f.dispatches.length, 2);
   assert.equal(f.dispatches[1].sessionId, f.dispatches[0].sessionId);
+});
+
+test("late thread join prepends the five latest prior messages once without changing display text", async (t) => {
+  const f = fixture(t, { requireMention: true, initialHistoryLimit: 5, labelSenders: true });
+  f.controls.slack = async (method) => {
+    if (method !== "conversations.replies") return;
+    return { ok: true, messages: [1, 2, 4, 3, 5, 6, 7].map((n) => ({ ts: `${n}.0`, user: "U123", text: `message ${n}` })) };
+  };
+  await f.start();
+  // Queue the next reply while the first join is still being admitted.
+  await Promise.all([
+    f.emit(event("7.0", { type: "app_mention", thread_ts: "1.0", text: "<@UBOT> join us" })),
+    f.emit(event("8.0", { thread_ts: "1.0", text: "next turn" })),
+  ]);
+  await f.medium.stop();
+
+  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.replies").map(({ args }) => args), [
+    { channel: "C123", ts: "1.0", limit: 7 },
+  ]);
+  assert.deepEqual(f.dispatches.map(({ prompt }) => prompt), [
+    "<slack_thread_history>\nAvery Lee: message 2\nAvery Lee: message 3\nAvery Lee: message 4\nAvery Lee: message 5\nAvery Lee: message 6\n</slack_thread_history>\n\nFrom: Avery Lee (U123)\njoin us",
+    "From: Avery Lee (U123)\nnext turn",
+  ]);
+  assert.deepEqual([...f.committed.values()].map(({ displayText }) => displayText), ["join us", "next turn"]);
+});
+
+test("a channel can opt into thread history and a timed-out fetch still commits the join", async (t) => {
+  const f = fixture(t, { channels: { C123: { initialHistoryLimit: 1 } }, enrichmentTimeoutMs: 15 });
+  const fetch = gate();
+  f.controls.slack = async (method) => {
+    if (method === "conversations.replies") {
+      await fetch.promise;
+      return { ok: true, messages: [{ ts: "1.0", text: "too late" }] };
+    }
+  };
+  await f.start();
+  try {
+    f.emit(event("2.0", { thread_ts: "1.0" }));
+    await until(() => f.dispatches.length === 1);
+    await f.emit(event("3.0", { thread_ts: "1.0", text: "still here" }));
+  } finally {
+    fetch.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.replies").map(({ args }) => args), [
+    { channel: "C123", ts: "1.0", limit: 3 },
+  ]);
+  assert.deepEqual(f.dispatches.map(({ prompt }) => prompt), ["hello", "still here"]);
 });
 
 test("participating thread wakes without re-tagging and NO_REPLY stays completely quiet without flashing", async (t) => {

@@ -15,6 +15,28 @@ import { SlackMessageSlot } from "./slot.js";
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
 
+function writeToken(cfg: SlackConfig): string {
+  return cfg.userTokenReadOnly === false ? cfg.userToken ?? cfg.botToken : cfg.botToken;
+}
+
+function enrichmentSignal(cfg: SlackConfig): AbortSignal {
+  return cfg.enrichmentTimeoutMs ? AbortSignal.timeout(cfg.enrichmentTimeoutMs) : new AbortController().signal;
+}
+
+async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
+  let abort = () => {};
+  const aborted = new Promise<undefined>((resolve) => {
+    abort = () => resolve(undefined);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    return await Promise.race([aborted, promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 class SerialByKey {
   private readonly tails = new Map<string, Promise<void>>();
 
@@ -46,6 +68,7 @@ export class SlackAdapter implements OodaMedium {
   private cfg: SlackConfig;
   private web: WebClient;
   private postWeb: WebClient;
+  private userWeb?: WebClient;
   private socket?: SocketModeClient;
   private bot?: { userId: string; botId?: string };
   private unsubscribeChildren?: () => void;
@@ -65,11 +88,13 @@ export class SlackAdapter implements OodaMedium {
     this.host = host;
     this.cfg = normalizeSlackConfig(host.pluginConfig, host.stateDir);
     this.web = new WebClient(this.cfg.botToken);
-    this.postWeb = postClient(this.cfg.botToken);
+    this.postWeb = postClient(writeToken(this.cfg));
+    this.userWeb = this.cfg.userToken ? new WebClient(this.cfg.userToken) : undefined;
   }
 
   get config(): SlackConfig { return this.cfg; }
-  get webClient(): WebClient { return this.web; }
+  get webClient(): WebClient { return this.cfg.userTokenReadOnly === false ? this.readWebClient : this.web; }
+  get readWebClient(): WebClient { return this.userWeb ?? this.web; }
 
   start(): Promise<void> {
     return this.lifecycle.run(this.id, () => this.connect());
@@ -138,26 +163,26 @@ export class SlackAdapter implements OodaMedium {
       const previous = this.cfg;
       const credentialsChanged = next.appToken !== previous.appToken || next.botToken !== previous.botToken
         || next.accountId !== previous.accountId;
-      if (!credentialsChanged) {
-        this.cfg = next;
-        return;
-      }
-      if (!next.appToken || !next.botToken) throw new Error("Slack appToken and botToken are required");
-      const running = Boolean(this.socket);
-      if (running) await this.disconnect();
+      if (credentialsChanged && (!next.appToken || !next.botToken)) throw new Error("Slack appToken and botToken are required");
+      const reconnect = credentialsChanged && Boolean(this.socket);
+      if (reconnect) await this.disconnect();
       const previousWeb = this.web;
       const previousPostWeb = this.postWeb;
-      this.web = new WebClient(next.botToken);
-      this.postWeb = postClient(next.botToken);
+      const previousUserWeb = this.userWeb;
+      if (next.botToken !== previous.botToken) this.web = new WebClient(next.botToken);
+      if (writeToken(next) !== writeToken(previous)) this.postWeb = postClient(writeToken(next));
+      if (next.userToken !== previous.userToken) this.userWeb = next.userToken ? new WebClient(next.userToken) : undefined;
       this.cfg = next;
-      this.senderNames.clear();
-      if (!running) return;
+      if (credentialsChanged || this.userWeb !== previousUserWeb) this.senderNames.clear();
+      if (!reconnect) return;
       try {
         await this.connect();
       } catch (error) {
         this.cfg = previous;
         this.web = previousWeb;
         this.postWeb = previousPostWeb;
+        this.userWeb = previousUserWeb;
+        this.senderNames.clear();
         await this.connect().catch(() => this.host.logger.error("Slack connection could not be restored after config reload"));
         throw error;
       }
@@ -186,6 +211,9 @@ export class SlackAdapter implements OodaMedium {
     }
     const { sessionKey, principal, firstReplyOnly, allowSilentReply, requiresParticipatingThread } = inbound;
     const eventKey = `slack:${event.channel}:${event.ts}`;
+    const historyLimit = event.thread_ts
+      ? cfg.channels[event.channel]?.initialHistoryLimit ?? cfg.channels["*"]?.initialHistoryLimit ?? cfg.initialHistoryLimit
+      : 0;
     const shared = this.enriching.get(eventKey) ?? { users: 0 };
     this.enriching.set(eventKey, shared);
     shared.users++;
@@ -194,15 +222,19 @@ export class SlackAdapter implements OodaMedium {
     if (!requiresParticipatingThread) void enrich().catch(() => {});
     await this.ingress.run(sessionKey, async () => {
       // A tagged root may still be enriching ahead of this reply on the same key.
-      if (requiresParticipatingThread && !this.host.transcripts.getSessionByKey(sessionKey)) {
+      const session = (requiresParticipatingThread || historyLimit > 0) && this.host.transcripts.getSessionByKey(sessionKey);
+      if (requiresParticipatingThread && !session) {
         await ack();
         return;
       }
-      const { userName, images, attachments, notes } = await enrich();
+      const [{ userName, images, attachments, notes }, history] = await Promise.all([
+        enrich(),
+        !session && historyLimit > 0 ? this.threadHistory(cfg, event, historyLimit) : undefined,
+      ]);
       principal.userName = userName;
       const text = [inbound.prompt, ...notes].filter(Boolean).join("\n");
       const labeled = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
-      const prompt = allowSilentReply ? `${labeled}\n\n${SILENT_REPLY_HINT}` : labeled;
+      const prompt = [history, labeled, allowSilentReply ? SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
       const occurredAt = Number(event.ts) * 1000;
       const receipt = this.host.commitIngress({
         eventKey, sessionKey, prompt, displayText: inbound.prompt,
@@ -247,7 +279,7 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private async enrich(cfg: SlackConfig, event: SlackInboundEvent, principal: Principal) {
-    const signal = cfg.enrichmentTimeoutMs ? AbortSignal.timeout(cfg.enrichmentTimeoutMs) : new AbortController().signal;
+    const signal = enrichmentSignal(cfg);
     const name = cfg.labelSenders && principal.userId ? this.senderName(principal.userId, signal) : undefined;
     const files = await Promise.all((event.files ?? []).map(async (file) => {
       try {
@@ -268,15 +300,36 @@ export class SlackAdapter implements OodaMedium {
     return { userName: await name, images: images.length ? images : undefined, attachments: attachments.length ? attachments : undefined, notes };
   }
 
+  private async threadHistory(cfg: SlackConfig, event: SlackInboundEvent, limit: number): Promise<string | undefined> {
+    if (!event.thread_ts) return;
+    const signal = enrichmentSignal(cfg);
+    const response = await untilAborted(this.readWebClient.conversations.replies({
+      channel: event.channel, ts: event.thread_ts, limit: limit + 2,
+    }), signal).catch(() => undefined);
+    if (!response?.ok) return;
+    const before = Number(event.ts);
+    const messages = (response.messages ?? []).flatMap(({ ts, text, user }) => {
+      const time = Number(ts);
+      const body = text?.trim();
+      return time < before && body ? [{ time, body, user }] : [];
+    }).sort((a, b) => a.time - b.time).slice(-limit);
+    if (!messages.length) return;
+    const lines = await Promise.all(messages.map(async ({ body, user }) =>
+      cfg.labelSenders && user ? `${await this.senderName(user, signal)}: ${body}` : body));
+    const history = lines.join("\n").replace(/<(\/?slack_thread_history)>/g, "&lt;$1&gt;");
+    return `<slack_thread_history>\n${history}\n</slack_thread_history>`;
+  }
+
   private async senderName(userId: string, signal: AbortSignal): Promise<string> {
+    if (signal.aborted) return userId;
     let name = this.senderNames.get(userId);
     if (!name) {
-      name = this.web.users.info({ user: userId }).then(({ ok, user }) => {
+      name = this.readWebClient.users.info({ user: userId }).then(({ ok, user }) => {
         if (!ok) throw new Error("Slack users.info failed");
         return [user?.profile?.display_name, user?.real_name, user?.profile?.real_name, user?.name]
           .find((value) => value?.trim())?.replace(/\s+/g, " ").trim() ?? userId;
       }).catch(() => {
-        this.senderNames.delete(userId);
+        if (this.senderNames.get(userId) === name) this.senderNames.delete(userId);
         return userId;
       });
       // Bound the cache for long-running medium instances.
@@ -286,23 +339,13 @@ export class SlackAdapter implements OodaMedium {
       }
       this.senderNames.set(userId, name);
     }
-    if (signal.aborted) return userId;
-    let timeout = () => {};
-    const fallback = new Promise<string>((resolve) => {
-      timeout = () => resolve(userId);
-      signal.addEventListener("abort", timeout, { once: true });
-    });
-    try {
-      return await Promise.race([name, fallback]);
-    } finally {
-      signal.removeEventListener("abort", timeout);
-    }
+    return await untilAborted(name, signal) ?? userId;
   }
 
   private async react(action: "add" | "remove", event: SlackInboundEvent, name: string): Promise<boolean> {
     let failure: string | undefined;
     try {
-      const response = await this.web.reactions[action]({ channel: event.channel, timestamp: event.ts, name });
+      const response = await this.webClient.reactions[action]({ channel: event.channel, timestamp: event.ts, name });
       if (response.ok) return true;
       failure = response.error;
     } catch (error) {
@@ -342,7 +385,7 @@ export class SlackAdapter implements OodaMedium {
       update: async (ts, body) => { await this.writeUpdate(route(), ts, body); },
       delete: async (ts) => {
         const address = route();
-        await this.write(undefined, address, "delete", () => this.web.chat.delete({ channel: address.channelId, ts }), ts);
+        await this.write(undefined, address, "delete", () => this.webClient.chat.delete({ channel: address.channelId, ts }), ts);
       },
       warn: (error) => this.host.logger.warn("Slack streaming reply write failed", { error: error instanceof Error ? error.message : String(error) }),
     }, allowSilentReply);
@@ -421,7 +464,7 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private writeUpdate(target: MediumDeliveryTarget, ts: string, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
-    return this.write(source, target, "update", () => this.web.chat.update({ channel: target.channelId, ts, text, blocks }), ts);
+    return this.write(source, target, "update", () => this.webClient.chat.update({ channel: target.channelId, ts, text, blocks }), ts);
   }
 
   update(target: MediumDeliveryTarget, ts: string, text: string, blocks?: SlackBlocks, source?: DeliverySource) {

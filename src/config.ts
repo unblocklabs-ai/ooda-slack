@@ -14,11 +14,14 @@ interface ChannelRule {
   allowBots?: boolean;
   allowFrom?: string[];
   replyToMode?: ReplyToMode;
+  initialHistoryLimit?: number;
 }
 
 export interface SlackConfig {
   appToken: string;
   botToken: string;
+  userToken?: string;
+  userTokenReadOnly: boolean;
   accountId: string;
   dmPolicy: Policy;
   groupPolicy: Policy;
@@ -35,6 +38,7 @@ export interface SlackConfig {
   allowBots: boolean;
   labelSenders: boolean;
   enrichmentTimeoutMs: number;
+  initialHistoryLimit: number;
   rateLimitMaxWaitMs: number;
   streamEdits: boolean;
   streamThrottleMs: number;
@@ -68,6 +72,10 @@ function interval(value: unknown, fallback: number, max: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, max) : fallback;
 }
 
+function nonnegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export function expandHome(value: string): string {
   return value === "~" ? homedir() : value.startsWith("~/") ? join(homedir(), value.slice(2)) : value;
 }
@@ -86,6 +94,8 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
   return {
     appToken: string(raw.appToken) ?? "",
     botToken: string(raw.botToken) ?? "",
+    userToken: string(raw.userToken),
+    userTokenReadOnly: boolean(raw.userTokenReadOnly) ?? true,
     accountId: string(raw.accountId) ?? "default",
     dmPolicy: choice(raw.dmPolicy, policies) ?? "allowlist",
     groupPolicy: choice(raw.groupPolicy, policies) ?? "allowlist",
@@ -103,6 +113,7 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
         allowBots: boolean(rule.allowBots),
         allowFrom: list(rule.allowFrom),
         replyToMode: choice(rule.replyToMode, modes),
+        initialHistoryLimit: nonnegativeInteger(rule.initialHistoryLimit),
       }];
     })),
     replyToMode: choice(raw.replyToMode, modes) ?? "all",
@@ -117,6 +128,7 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     allowBots: boolean(raw.allowBots) ?? false,
     labelSenders: boolean(raw.labelSenders) ?? false,
     enrichmentTimeoutMs,
+    initialHistoryLimit: nonnegativeInteger(raw.initialHistoryLimit) ?? 0,
     rateLimitMaxWaitMs: interval(raw.rateLimitMaxWaitMs, 10_000, 2_147_483_647),
     streamEdits: boolean(raw.streamEdits) ?? true,
     streamThrottleMs: interval(raw.streamThrottleMs, 1000, 2_147_483_647),
