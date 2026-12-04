@@ -788,6 +788,17 @@ test("medium delivery strips the channel prefix without opening a DM", async (t)
   assert.ok(!f.calls.some(({ method }) => method === "conversations.open"));
 });
 
+test("medium preview resolves and caches DM IDs and preserves channel threads without posting", async (t) => {
+  const f = fixture(t);
+  assert.ok(f.medium.previewDelivery);
+  assert.deepEqual(await f.medium.previewDelivery({ channelId: "user:U123" }), { channelId: "D123" });
+  assert.deepEqual(await f.medium.previewDelivery({ channelId: "U123" }), { channelId: "D123" });
+  assert.deepEqual(await f.medium.previewDelivery({ channelId: "channel:C123", threadId: "1.0" }),
+    { channelId: "C123", threadId: "1.0" });
+  assert.deepEqual(f.calls.map(({ method }) => method), ["conversations.open"]);
+  assert.equal(f.calls[0].args.users, "U123");
+});
+
 test("medium delivery posts native Block Kit arrays and envelopes to the SDK thread target", async (t) => {
   const f = fixture(t);
   await f.start();

@@ -512,17 +512,22 @@ export class SlackAdapter implements OodaMedium {
     return channelId;
   }
 
-  async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }> {
+  async previewDelivery(target: MediumDeliveryTarget): Promise<MediumDeliveryTarget> {
     if (target.accountId && target.accountId !== this.cfg.accountId) throw new Error("Slack target belongs to a different account");
-    const channelId = await this.deliveryChannel(target.channelId);
+    return { ...target, channelId: await this.deliveryChannel(target.channelId) };
+  }
+
+  async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }> {
+    const destination = await this.previewDelivery(target);
+    const { channelId, threadId } = destination;
     const chatType = channelId.startsWith("D") ? "direct" : "channel";
-    const key = slackSessionKey(chatType, channelId, target.threadId);
+    const key = slackSessionKey(chatType, channelId, threadId);
     const session = this.host.transcripts.getSessionByKey(key);
     const native = opts?.native;
     let blocks: unknown;
     if (Array.isArray(native)) blocks = native;
     else if (native && typeof native === "object" && "blocks" in native) blocks = native.blocks;
-    const [post] = await this.send({ ...target, channelId }, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
+    const [post] = await this.send(destination, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
     return { messageId: post?.ts };
   }
 
