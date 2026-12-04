@@ -74,6 +74,7 @@ export class SlackAdapter implements OodaMedium {
   private unsubscribeChildren?: () => void;
   private readonly pending = new Set<Promise<void>>();
   private readonly senderNames = new Map<string, Promise<string>>();
+  private dmChannels = new Map<string, Promise<string>>();
   private readonly enriching = new Map<string, { users: number; result?: ReturnType<SlackAdapter["enrich"]> }>();
   private readonly lifecycle = new SerialByKey();
   private readonly ingress = new SerialByKey();
@@ -173,6 +174,7 @@ export class SlackAdapter implements OodaMedium {
       if (writeToken(next) !== writeToken(previous)) this.postWeb = postClient(writeToken(next));
       if (next.userToken !== previous.userToken) this.userWeb = next.userToken ? new WebClient(next.userToken) : undefined;
       this.cfg = next;
+      if (this.postWeb !== previousPostWeb || next.accountId !== previous.accountId) this.dmChannels = new Map();
       if (credentialsChanged || this.userWeb !== previousUserWeb) this.senderNames.clear();
       if (!reconnect) return;
       try {
@@ -182,6 +184,7 @@ export class SlackAdapter implements OodaMedium {
         this.web = previousWeb;
         this.postWeb = previousPostWeb;
         this.userWeb = previousUserWeb;
+        this.dmChannels = new Map();
         this.senderNames.clear();
         await this.connect().catch(() => this.host.logger.error("Slack connection could not be restored after config reload"));
         throw error;
@@ -481,15 +484,45 @@ export class SlackAdapter implements OodaMedium {
     return posts;
   }
 
+  private async deliveryChannel(raw: string): Promise<string> {
+    const id = raw.trim();
+    if (!/^user:/i.test(id) && !/^U[A-Z0-9]+$/.test(id)) {
+      const channel = id.replace(/^channel:/i, "").trim();
+      if (!channel) throw new Error("Slack channel ID is required");
+      return channel;
+    }
+
+    const userId = id.replace(/^user:/i, "").trim();
+    if (!/^[UW][A-Z0-9]+$/.test(userId)) throw new Error("Invalid Slack user ID");
+    const cache = this.dmChannels;
+    let pending = cache.get(userId);
+    if (!pending) {
+      pending = this.postWeb.conversations.open({ users: userId }).then(({ ok, channel }) => {
+        const channelId = channel?.id?.trim();
+        if (!ok || !channelId) throw new Error(`Slack returned no DM channel ID for ${userId}`);
+        return channelId;
+      }).catch((error: unknown) => {
+        cache.delete(userId);
+        throw error;
+      });
+      cache.set(userId, pending);
+    }
+    const channelId = await pending;
+    if (cache !== this.dmChannels) throw new Error("Slack delivery credentials changed while opening a DM");
+    return channelId;
+  }
+
   async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }> {
-    const chatType = target.channelId.startsWith("D") ? "direct" : "channel";
-    const key = slackSessionKey(chatType, target.channelId, target.threadId);
+    if (target.accountId && target.accountId !== this.cfg.accountId) throw new Error("Slack target belongs to a different account");
+    const channelId = await this.deliveryChannel(target.channelId);
+    const chatType = channelId.startsWith("D") ? "direct" : "channel";
+    const key = slackSessionKey(chatType, channelId, target.threadId);
     const session = this.host.transcripts.getSessionByKey(key);
     const native = opts?.native;
     let blocks: unknown;
     if (Array.isArray(native)) blocks = native;
     else if (native && typeof native === "object" && "blocks" in native) blocks = native.blocks;
-    const [post] = await this.send(target, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
+    const [post] = await this.send({ ...target, channelId }, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
     return { messageId: post?.ts };
   }
 

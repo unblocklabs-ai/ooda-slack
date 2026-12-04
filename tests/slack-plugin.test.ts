@@ -757,6 +757,37 @@ test("credential reload disconnects the old socket and delivers with the new acc
   assert.equal(f.messages.get(posted.messageId), "**unconverted**");
 });
 
+test("medium delivery resolves user targets to DM channels and reuses the mapping", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  for (const channelId of ["user:U123", "U123", "  UsEr: U123  "]) {
+    await f.medium.deliver({ channelId }, "hi");
+  }
+  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.open").map(({ args }) => args.users), ["U123"]);
+  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.channel, args.text]),
+    [["D123", "hi"], ["D123", "hi"], ["D123", "hi"]]);
+});
+
+test("medium delivery accepts a bare user ID and retries a failed DM resolution", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.controls.slack = async method => method === "conversations.open" ? { ok: true } : undefined;
+  await assert.rejects(f.medium.deliver({ channelId: "U123" }, "hi"), /no DM channel ID/);
+  assert.ok(!f.calls.some(({ method }) => method === "chat.postMessage"));
+  f.controls.slack = async () => undefined;
+  await f.medium.deliver({ channelId: "U123" }, "hi");
+  assert.equal(f.calls.at(-1)?.args.channel, "D123");
+});
+
+test("medium delivery strips the channel prefix without opening a DM", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  await f.medium.deliver({ channelId: "channel:C123" }, "hi");
+  assert.equal(f.calls.at(-1)?.method, "chat.postMessage");
+  assert.equal(f.calls.at(-1)?.args.channel, "C123");
+  assert.ok(!f.calls.some(({ method }) => method === "conversations.open"));
+});
+
 test("medium delivery posts native Block Kit arrays and envelopes to the SDK thread target", async (t) => {
   const f = fixture(t);
   await f.start();
