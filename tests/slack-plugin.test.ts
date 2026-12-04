@@ -621,7 +621,7 @@ test("subagent lifecycle serializes Block Kit updates onto a single persisted ca
   assert.ok(cardTs);
   assert.equal(writes[1].args.ts, cardTs);
   assert.equal(writes[2].args.ts, cardTs);
-  assert.match(String(writes[1].args.text), /search ×1\nLooking/);
+  assert.match(String(writes[1].args.text), /search ×1\n\nLooking/);
   assert.deepEqual(writes[0].args.blocks, [
     { type: "task_card", block_id: "child-run:1", task_id: "child-run", title: "Research", status: "in_progress" },
   ]);
@@ -632,7 +632,14 @@ test("subagent lifecycle serializes Block Kit updates onto a single persisted ca
       task_id: "child-run",
       title: "Research",
       status: "complete",
-      details: { type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: "Tools: search ×1\nLooking" }] }] },
+      details: {
+        type: "rich_text",
+        elements: [
+          { type: "rich_text_section", elements: [{ type: "text", text: "Looking" }] },
+          { type: "rich_text_section", elements: [{ type: "text", text: "\n" }] },
+          { type: "rich_text_section", elements: [{ type: "text", text: "Tools: search ×1" }] },
+        ],
+      },
       output: { type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: "Found it" }] }] },
     },
   ]);

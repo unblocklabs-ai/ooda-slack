@@ -624,11 +624,11 @@ export class SlackAdapter implements OodaMedium {
       : child.status === "completed" ? "complete" : "error";
     const title = boundedText(child.label || "Background task", 180);
     const counts = tools.size ? `Tools: ${boundedText(toolCounts(tools), 650)}` : "";
-    const details = [counts, note].filter(Boolean).join("\n");
+    const details = [note, counts].filter(Boolean).join("\n\n");
     const rawOutcome = ended ? (child.status === "completed" ? child.resultText : child.error || "Stopped") : undefined;
     const output = rawOutcome ? boundedText(stripBasicMarkdown(rawOutcome).trim(), 320) : undefined;
     const fallbackHeading = `${title} — ${child.status}`;
-    const fallbackBody = [counts, ended ? output : note].filter(Boolean).join("\n");
+    const fallbackBody = [counts, ended ? output : note].filter(Boolean).join("\n\n");
     const fallbackBlocks: SlackBlocks = [plainSection(fallbackHeading), ...(fallbackBody ? [plainSection(fallbackBody)] : [])];
     const text = [fallbackHeading, fallbackBody].filter(Boolean).join("\n");
     return this.track(this.childWrites.run(child.runId, async () => {

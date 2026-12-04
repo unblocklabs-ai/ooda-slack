@@ -38,6 +38,18 @@ export function stripBasicMarkdown(text: string): string {
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)");
 }
 
+function toRichText(text: string) {
+  const paragraphs = boundedText(text.trim(), 2800).split(/\n{2,}/).filter(Boolean);
+  const elements: Array<Record<string, unknown>> = [];
+  paragraphs.forEach((paragraph, index) => {
+    if (index > 0) {
+      elements.push({ type: "rich_text_section", elements: [{ type: "text", text: "\n" }] });
+    }
+    elements.push({ type: "rich_text_section", elements: [{ type: "text", text: paragraph }] });
+  });
+  return { type: "rich_text", elements };
+}
+
 export function taskCardBlock(input: {
   taskId: string;
   blockId: string;
@@ -46,10 +58,6 @@ export function taskCardBlock(input: {
   details?: string;
   output?: string;
 }): SlackBlocks[number] {
-  const richText = (text: string) => ({
-    type: "rich_text",
-    elements: [{ type: "rich_text_section", elements: [{ type: "text", text: boundedText(text, 2800) }] }],
-  });
   const block: Record<string, unknown> = {
     type: "task_card",
     block_id: boundedText(input.blockId, 255),
@@ -57,8 +65,8 @@ export function taskCardBlock(input: {
     title: boundedText(input.title, 180),
     status: input.status,
   };
-  if (input.details?.trim()) block.details = richText(input.details.trim());
-  if (input.output?.trim()) block.output = richText(input.output.trim());
+  if (input.details?.trim()) block.details = toRichText(input.details);
+  if (input.output?.trim()) block.output = toRichText(input.output);
   return block as unknown as SlackBlocks[number];
 }
 
