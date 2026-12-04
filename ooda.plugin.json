@@ -1,7 +1,7 @@
 {
   "id": "ooda-slack",
   "name": "OODA Slack Medium",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js"
 }

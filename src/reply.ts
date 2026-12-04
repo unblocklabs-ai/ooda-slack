@@ -2,12 +2,13 @@ import type { TurnEvent } from "@unblocklabs/ooda-sdk";
 import type { SlackConfig } from "./config.js";
 import { markdownToSlack } from "./mrkdwn.js";
 import { boundedText, splitSlackText } from "./outbound.js";
+import { SlackMessageSlot } from "./slot.js";
 
 interface ReplyDelivery {
-  post(text: string): Promise<string>;
+  post(text: string, operationId: string): Promise<string>;
   update(ts: string, text: string): Promise<void>;
   delete(ts: string): Promise<void>;
-  warn(): void;
+  warn(error: unknown): void;
 }
 
 export type ToolCounts = Map<string, { done: number; failed: number }>;
@@ -25,7 +26,7 @@ export function toolCounts(tools: ToolCounts): string {
 
 /** A logical reply owns its segments, with at most one render in flight. */
 export class SlackReply {
-  private readonly posted: { ts: string; text: string }[] = [];
+  private readonly slots = new Map<number, SlackMessageSlot>();
   private readonly active = new Map<string, string>();
   private readonly completed: ToolCounts = new Map();
   private buffer = "";
@@ -76,11 +77,12 @@ export class SlackReply {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.dirty = false;
-      if (this.silentCandidate && !this.posted.length && this.looksLikeSilentPrefix(this.buffer) && !this.active.size && !this.completed.size) {
+      if (this.silentCandidate && this.looksLikeSilentPrefix(this.buffer) && !this.active.size && !this.completed.size
+        && [...this.slots.values()].every((slot) => slot.empty)) {
         return;
       }
       const text = [this.buffer, this.progress()].filter((part) => part.trim()).join("\n\n");
-      this.inFlight = this.render(text).catch(() => this.delivery.warn()).finally(() => {
+      this.inFlight = this.render(text).catch((error: unknown) => this.delivery.warn(error)).finally(() => {
         this.nextFlushAt = Date.now() + this.cfg.streamThrottleMs;
         this.inFlight = undefined;
         this.schedule();
@@ -101,16 +103,17 @@ export class SlackReply {
   private async render(text: string): Promise<void> {
     const chunks = splitSlackText(this.cfg.formatMrkdwn ? markdownToSlack(text) : text);
     for (const [i, chunk] of chunks.entries()) {
-      const posted = this.posted[i];
-      if (!posted) this.posted.push({ ts: await this.delivery.post(chunk), text: chunk });
-      else if (chunk !== posted.text) {
-        await this.delivery.update(posted.ts, chunk);
-        posted.text = chunk;
-      }
+      const slot = this.slots.get(i) ?? new SlackMessageSlot();
+      this.slots.set(i, slot);
+      await slot.render(chunk, {
+        post: (operationId) => this.delivery.post(chunk, operationId),
+        update: (ts) => this.delivery.update(ts, chunk),
+      });
     }
-    while (this.posted.length > chunks.length) {
-      await this.delivery.delete(this.posted[this.posted.length - 1].ts);
-      this.posted.pop();
+    for (const [i, slot] of this.slots) {
+      if (i < chunks.length) continue;
+      await slot.delete((ts) => this.delivery.delete(ts));
+      if (slot.empty) this.slots.delete(i);
     }
   }
 }

@@ -2,6 +2,7 @@ import type { Principal } from "@unblocklabs/ooda-sdk";
 import type { ReplyToMode, SlackChatType, SlackConfig } from "./config.js";
 
 export interface SlackFile {
+  id?: string;
   name?: string;
   mimetype?: string;
   url_private?: string;
@@ -49,7 +50,7 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
   if (event.type !== "message" && event.type !== "app_mention") return null;
   const userId = event.user || event.bot_id;
   if (!event.channel || !event.ts || !userId || event.user === botUserId || (event.bot_id && event.bot_id === botId)) return null;
-  if (event.subtype && event.subtype !== "file_share" && event.subtype !== "bot_message") return null;
+  if (event.subtype && event.subtype !== "file_share" && event.subtype !== "bot_message" && event.subtype !== "thread_broadcast") return null;
 
   const channelType = event.channel_type ?? event.channel[0];
   const chatType: SlackChatType = channelType === "im" || channelType === "D" ? "direct"

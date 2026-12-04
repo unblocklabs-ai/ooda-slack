@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { ErrorCode, type ChatPostMessageArguments, type WebAPICallResult } from "@slack/web-api";
+import { setTimeout as delay } from "node:timers/promises";
+import { ErrorCode, WebClient, type ChatPostMessageArguments, type WebAPICallResult } from "@slack/web-api";
 import type { MediumDeliveryTarget, OodaHostContext } from "@unblocklabs/ooda-sdk";
 
 export type SlackBlocks = Extract<ChatPostMessageArguments, { blocks: unknown }>["blocks"];
@@ -48,6 +49,34 @@ export function slackError(error: unknown): string | undefined {
 export interface DeliverySource {
   sessionId: string;
   runId?: string;
+  operationId?: string;
+}
+
+export class SlackPostUncertainError extends Error {
+  constructor(cause: unknown) {
+    super("Slack message may already exist; do not resend", { cause });
+  }
+}
+
+export function postClient(token: string): WebClient {
+  return new WebClient(token, { retryConfig: { retries: 0 }, rejectRateLimitedCalls: true });
+}
+
+export async function postSlack(client: WebClient, args: ChatPostMessageArguments, maxWaitMs: number) {
+  let remainingMs = maxWaitMs;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await client.chat.postMessage(args);
+    } catch (error) {
+      if (attempt === 3 || maxWaitMs === 0 || typeof error !== "object" || !error
+        || !("code" in error) || error.code !== ErrorCode.RateLimitedError
+        || !("retryAfter" in error) || typeof error.retryAfter !== "number") throw error;
+      const waitMs = error.retryAfter * 1000;
+      if (!Number.isFinite(waitMs) || waitMs < 0 || waitMs > remainingMs) throw error;
+      remainingMs -= waitMs;
+      if (waitMs > 0) await delay(waitMs);
+    }
+  }
 }
 
 export async function writeSlack<T extends WebAPICallResult>(
@@ -58,7 +87,9 @@ export async function writeSlack<T extends WebAPICallResult>(
   call: () => Promise<T>,
   messageId?: string,
 ): Promise<T> {
-  const intent = source && { ...source, operationId: randomUUID(), medium: "slack", target };
+  const intent = source && {
+    sessionId: source.sessionId, runId: source.runId, operationId: source.operationId ?? randomUUID(), medium: "slack", target,
+  };
   const record = (status: "committed" | "failed" | "unknown", platformReceipt: Record<string, unknown>) => {
     if (!intent) return;
     try {
@@ -73,8 +104,10 @@ export async function writeSlack<T extends WebAPICallResult>(
   try {
     response = await call();
   } catch (error) {
-    const rejected = typeof error === "object" && error !== null && "code" in error && error.code === ErrorCode.PlatformError;
+    const rejected = typeof error === "object" && error !== null && "code" in error
+      && (error.code === ErrorCode.PlatformError || error.code === ErrorCode.RateLimitedError);
     record(rejected ? "failed" : "unknown", { action, messageId, error: slackError(error) });
+    if (!rejected && action === "post") throw new SlackPostUncertainError(error);
     throw error;
   }
   if (!response.ok) {
@@ -84,7 +117,7 @@ export async function writeSlack<T extends WebAPICallResult>(
   const ts = "ts" in response && typeof response.ts === "string" ? response.ts : messageId;
   if (action === "post" && !ts) {
     record("unknown", { action });
-    throw new Error("Slack postMessage did not return a message timestamp");
+    throw new SlackPostUncertainError(new Error("Slack postMessage did not return a message timestamp"));
   }
   record("committed", { action, messageId: ts });
   return response;

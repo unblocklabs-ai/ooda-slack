@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { SocketModeClient } from "@slack/socket-mode";
-import { WebClient, type WebAPICallResult } from "@slack/web-api";
+import { ErrorCode, WebClient, type WebAPICallResult, type WebAPIRateLimitedError } from "@slack/web-api";
 import type {
   ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
-  OodaMedium, OodaTool, RunnerTurnResult, ToolCallContext,
+  OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, ToolCallContext,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig } from "@unblocklabs/ooda-slack";
 
@@ -48,6 +48,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   const childListeners = new Set<(event: ChildLifecycleEvent) => void | Promise<void>>();
   const controls = {
     beforeCommit: (_input: IngestMessageInput) => {},
+    beforeDispatch: (_input: DispatchAcceptedTurnInput): Promise<void> | undefined => undefined,
     dispatch: async (input: DispatchAcceptedTurnInput) => done(input),
     steer: (_text: string) => false,
     slack: async (_method: string, _args: Record<string, unknown>): Promise<WebAPICallResult | undefined> => undefined,
@@ -102,7 +103,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   const missing = () => { throw new Error("Unexpected host call"); };
   const host: OodaHostContext = {
     agentId: "agent", agentName: "Agent", workspace: stateDir, stateDir, timezone: "UTC", sdkApiVersion: 1,
-    sdkMinorVersion: 0,
+    sdkMinorVersion: 1,
     defaults: { thinkingLevel: "off", autoApproveRunnerPrompts: false, claudeIdleTimeoutSec: 0 },
     pluginConfig: { ...config, ...settings },
     logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
@@ -135,6 +136,8 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     async dispatchTurn(input) {
       log.push("dispatch");
       dispatches.push(input);
+      const pending = controls.beforeDispatch(input);
+      if (pending) await pending;
       running.add(input.sessionId);
       try { return await controls.dispatch(input); } finally { running.delete(input.sessionId); }
     },
@@ -175,7 +178,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     return registeredTool.execute(params, ctx);
   }
   return {
-    host, log, warnings, controls, committed, receipts, dispatches, steers, intents, calls, messages, cardIds, childListeners,
+    host, log, warnings, controls, committed, receipts, dispatches, running, steers, intents, calls, messages, cardIds, childListeners,
     emit, tool, get medium() { return registered[0]; }, get connects() { return connects; }, get disconnects() { return disconnects; },
     async start() { await setup; assert.equal(registered[0].id, "slack"); await registered[0].start(); log.length = 0; },
     async reload(next: Record<string, unknown>) {
@@ -195,6 +198,73 @@ test("Socket Mode commits before ACK and dispatches once across message/app_ment
   assert.equal(f.dispatches[0].prompt, "hello");
   assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:1725550000.000001");
   assert.equal(f.dispatches[0].ingressEventId, f.receipts.get("slack:C123:1725550000.000001"));
+  assert.deepEqual(f.committed.get("slack:C123:1725550000.000001")?.recoveryMeta, {
+    firstReplyOnly: false, allowSilentReply: false, accountId: "default", channelId: "C123",
+    threadId: "1725550000.000001", messageId: "1725550000.000001",
+  });
+});
+
+test("startup recovers queued Slack ingress in sequence without re-ACKing or replying to a claim miss", async (t) => {
+  const f = fixture(t, { accountId: "work" });
+  const sessionKey = "slack:channel:C123:thread:1.0";
+  const row = (seq: number, prompt: string): PendingIngressDispatch => ({
+    seq, prompt, sessionKey, conversationId: "conversation", sessionId: `session:${sessionKey}`, eventId: `queued-${seq}`,
+    principal: { medium: "slack", accountId: "work", chatType: "channel", userId: "U123", channelId: "C123", threadId: "1.0", messageId: `${seq}.0` },
+    recoveryMeta: { firstReplyOnly: seq === 2, allowSilentReply: seq === 3 }, occurredAt: seq * 1000,
+  });
+  f.host.listPendingIngress = (medium, opts) => {
+    assert.equal(medium, "slack");
+    assert.deepEqual(opts, { accountId: "work" });
+    assert.equal(f.calls.at(-1)?.method, "auth.test");
+    assert.equal(f.connects, 0);
+    return [row(3, "silent"), row(1, "claim miss"), row(2, "reply")];
+  };
+  f.controls.dispatch = async (input) => {
+    if (input.prompt === "claim miss") return { ...done(input, "not mine"), noReply: true };
+    if (input.prompt === "silent") return done(input, "`NO_REPLY`");
+    await f.tool("message", { action: "send", text: "First" }, input);
+    return done(input, "Second");
+  };
+  await f.medium.start();
+  await f.medium.stop();
+  assert.deepEqual(f.dispatches.map(({ ingressEventId, prompt }) => [ingressEventId, prompt]), [
+    ["queued-1", "claim miss"], ["queued-2", "reply"], ["queued-3", "silent"],
+  ]);
+  assert.equal(f.committed.size, 0);
+  assert.ok(!f.log.includes("ack"));
+  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.text, args.thread_ts]), [
+    ["First", "1.0"], ["Second", undefined],
+  ]);
+  assert.deepEqual(f.warnings, []);
+});
+
+test("simultaneous message and app_mention share a single attachment download", async (t) => {
+  const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const f = fixture(t, { downloadsDir: dir });
+  const download = t.mock.method(globalThis, "fetch", async () => new Response("attachment"));
+  const files = [{ id: "F123", name: "notes.txt", url_private: "https://files.slack.com/notes.txt" }];
+  await f.start();
+  await Promise.all([
+    f.emit(event("1.0", { text: "<@UBOT> hello", files })),
+    f.emit(event("1.0", { type: "app_mention", text: "<@UBOT> hello", files })),
+  ]);
+  await f.medium.stop();
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(download.mock.callCount(), 1);
+  assert.equal((await readdir(dir)).length, 1);
+  assert.equal(f.committed.get("slack:C123:1.0")?.attachments?.[0]?.name, "notes.txt");
+});
+
+test("thread broadcasts are admitted to their original thread", async (t) => {
+  const f = fixture(t, { requireMention: true });
+  await f.start();
+  await f.emit(event("1.0", { text: "<@UBOT> start" }));
+  await f.emit(event("2.0", { subtype: "thread_broadcast", thread_ts: "1.0", text: "broadcast reply" }));
+  await f.medium.stop();
+  assert.equal(f.dispatches.length, 2);
+  assert.equal(f.dispatches[0].sessionId, f.dispatches[1].sessionId);
+  assert.match(f.dispatches[1].prompt, /broadcast reply/u);
 });
 
 test("commit failure leaves Slack unacknowledged; ACK failure after commit does not strand a turn", async (t) => {
@@ -295,7 +365,7 @@ test("authenticated file shares reach commit and dispatch; external hosts never 
   await f.start();
   f.emit(event("1.0", { subtype: "file_share", text: "", files: [
     { name: "../photo.png", url_private: "https://files.slack.com/a/photo.png" },
-    { name: "bogus", url_private_download: "https://files.slack.com.example.net/a" },
+    { id: "FBOGUS", name: "bogus", url_private_download: "https://files.slack.com.example.net/a" },
   ] }));
   await until(() => f.log.includes("reactions.remove"));
   f.emit(event("2.0"));
@@ -309,10 +379,22 @@ test("authenticated file shares reach commit and dispatch; external hosts never 
   assert.deepEqual(saved?.images, [{ data: "AQID", mimeType: "image/png" }]);
   assert.deepEqual(f.dispatches[0].images, saved?.images);
   assert.match(f.dispatches[0].prompt, /^From: Avery Lee \(U123\)\n\[Attached file:/);
-  assert.match(f.dispatches[0].prompt, /attachment unavailable: bogus/);
+  assert.match(f.dispatches[0].prompt, /\[Slack attachment unavailable: bogus \(fileId: FBOGUS\)\]/);
   assert.equal(f.calls.filter(({ method }) => method === "users.info").length, 1);
   assert.deepEqual(f.log.slice(0, 6), ["users.info", "commit", "ack", "reactions.add", "dispatch", "reactions.remove"]);
   assert.deepEqual(f.calls.find(({ method }) => method === "reactions.add")?.args, { channel: "C123", timestamp: "1.0", name: "eyes" });
+});
+
+test("a timed-out attachment leaves a recoverable file ID in the dispatched prompt", async (t) => {
+  const f = fixture(t, { enrichmentTimeoutMs: 15 });
+  t.mock.method(globalThis, "fetch", async (_url: URL, options: RequestInit) => {
+    await delay(60_000, undefined, { signal: options.signal!, ref: false });
+    assert.fail("download should have been cancelled");
+  });
+  await f.start();
+  f.emit(event("1.0", { files: [{ id: "FSLOW", name: "slow.txt", url_private: "https://files.slack.com/slow.txt" }] }));
+  await until(() => f.dispatches.length === 1);
+  assert.match(f.dispatches[0].prompt, /\[Slack attachment unavailable: slow\.txt \(fileId: FSLOW\)\]/);
 });
 
 test("steer uses the committed session ID; false and followup queue without starting overlapping turns", async (t) => {
@@ -321,7 +403,10 @@ test("steer uses the committed session ID; false and followup queue without star
   t.after(() => hold.resolve());
   f.controls.steer = (text) => text === "interrupt";
   f.controls.dispatch = async (input) => {
-    if (input.prompt === "hold") await hold.promise;
+    if (input.prompt === "hold") {
+      input.onEvent?.({ type: "status", text: "Working" });
+      await hold.promise;
+    }
     return done(input);
   };
   f.controls.slack = async (method) => method === "reactions.add" ? { ok: false, error: "missing_scope" } : undefined;
@@ -351,7 +436,10 @@ test("another sender in the same thread queues a turn under their own principal 
   const hold = gate();
   f.controls.steer = () => true;
   f.controls.dispatch = async (input) => {
-    if (input.prompt === "hold") await hold.promise;
+    if (input.prompt === "hold") {
+      input.onEvent?.({ type: "status", text: "Working" });
+      await hold.promise;
+    }
     return done(input);
   };
   await f.start();
@@ -370,6 +458,28 @@ test("another sender in the same thread queues a turn under their own principal 
     ["U123", "hold"], ["U456", "my own question"],
   ]);
   assert.equal(f.dispatches[1].sessionId, f.dispatches[0].sessionId);
+});
+
+test("a pending Slack dispatch cannot steer the cron turn running in its session", async (t) => {
+  const f = fixture(t, { replyToMode: "off" });
+  const cron = gate();
+  f.controls.beforeDispatch = (input) => input.prompt === "queued" ? cron.promise : undefined;
+  f.controls.steer = () => true;
+  await f.start();
+  const id = "session:slack:channel:C123";
+  f.running.add(id);
+  try {
+    await f.emit(event("1.0", { text: "queued" }));
+    await until(() => f.dispatches.length === 1);
+    await f.emit(event("2.0", { text: "follow-up" }));
+    await Promise.resolve(); // Let ingress continue past ACK while the cron turn is still running.
+    assert.deepEqual(f.steers, []);
+  } finally {
+    f.running.delete(id);
+    cron.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual(f.dispatches.map(({ prompt }) => prompt), ["queued", "follow-up"]);
 });
 
 test("mrkdwn converts prose and leaves inline, fenced and unfinished code byte-for-byte", () => {
@@ -421,6 +531,9 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     assert.ok(chunk.length <= 3900);
     assert.equal(Buffer.from(chunk).toString(), chunk);
   }
+  const creates = f.intents.filter(({ status }) => status === "in_flight");
+  assert.equal(creates.length, f.messages.size, "stream edits must not create separate intent rows");
+  assert.ok(creates.every(({ platformReceipt }) => platformReceipt?.action === "post"));
   for (const [before, after] of f.intents.filter((intent) => intent.status === "in_flight").map((before) => [
     before, f.intents.find((intent) => intent.operationId === before.operationId && intent.status === "committed"),
   ] as const)) {
@@ -429,6 +542,32 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     assert.equal(typeof after?.platformReceipt?.messageId, "string");
   }
   assert.equal(f.intents.at(-1)?.runId, "run-1");
+});
+
+test("finish never reposts a streamed segment Slack may have accepted", async (t) => {
+  const f = fixture(t);
+  const turn = gate();
+  f.controls.slack = async (method, args) => {
+    if (method !== "chat.postMessage") return;
+    if (f.messages.size) return;
+    f.messages.set("accepted-before-disconnect", String(args.text));
+    throw new Error("connection lost after Slack accepted the message");
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Draft" });
+    await turn.promise;
+    return done(input, "Final");
+  };
+  await f.start();
+  try {
+    f.emit();
+    await until(() => f.intents.some(intent => intent.status === "unknown"));
+  } finally {
+    turn.resolve();
+  }
+  await f.medium.stop();
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+  assert.deepEqual([...f.messages.values()], ["Draft"]);
 });
 
 test("silent turns are nudged in the active session, and noReply clears a streamed draft", async (t) => {
@@ -479,10 +618,68 @@ test("subagent lifecycle serializes Block Kit updates onto a single persisted ca
     { type: "section", text: { type: "plain_text", text: "Research — completed" } },
     { type: "section", text: { type: "plain_text", text: "Tools: search ×1\nFound it" } },
   ]);
+  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "committed"]);
   assert.equal(f.intents.at(-1)?.sessionId, "parent");
   assert.equal(f.intents.at(-1)?.runId, "child-run");
   await f.medium.stop();
   assert.equal(f.childListeners.size, 0);
+});
+
+test("subagent lifecycle does not recreate a card Slack may have accepted", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const child: ChildRunInfo = {
+    runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
+    runner: "fixture", model: null, status: "running", medium: "slack", channelId: "C123", threadId: "1.0",
+    cardMessageId: null, startedAt: 1, endedAt: null, resultText: null, error: null,
+  };
+  f.controls.slack = async (method, args) => {
+    if (method !== "chat.postMessage" || f.messages.size) return;
+    f.messages.set("accepted-before-disconnect", String(args.text));
+    throw new Error("connection lost after Slack accepted the card");
+  };
+  await f.start();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await publish({ type: "spawned", child });
+  await publish({ type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, statusText: "Looking" });
+  await publish({ type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } });
+  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), ["chat.postMessage"]);
+  assert.deepEqual([...f.messages.values()], ["Research — running"]);
+  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "unknown"]);
+});
+
+test("single-post 429 retries wait for Slack and share one outbound intent", async (t) => {
+  const f = fixture(t, { rateLimitMaxWaitMs: 1000 });
+  const rateLimit: WebAPIRateLimitedError = Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError as const, retryAfter: 1 });
+  let rejected = false;
+  f.controls.slack = async (method) => {
+    if (method === "chat.postMessage" && !rejected) {
+      rejected = true;
+      throw rateLimit;
+    }
+  };
+  await f.start();
+  await f.emit();
+  await until(() => f.dispatches.length === 1);
+  await f.tool("message", { action: "send", text: "Only once" });
+  const posts = f.calls.filter(({ method }) => method === "chat.postMessage");
+  assert.equal(posts.length, 2);
+  assert.ok(posts[1].at - posts[0].at >= 1000, "retried before Retry-After elapsed");
+  assert.deepEqual([...f.messages.values()], ["Only once"]);
+  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "committed"]);
+  assert.equal(new Set(f.intents.map(({ operationId }) => operationId)).size, 1);
+});
+
+test("a 429 outside the wait budget fails without retrying early", async (t) => {
+  const f = fixture(t, { rateLimitMaxWaitMs: 50 });
+  const rateLimit: WebAPIRateLimitedError = Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError as const, retryAfter: 1 });
+  f.controls.slack = async (method) => { if (method === "chat.postMessage") throw rateLimit; };
+  await f.start();
+  await f.emit();
+  await until(() => f.dispatches.length === 1);
+  await assert.rejects(f.tool("message", { action: "send", text: "Do not retry" }), { code: ErrorCode.RateLimitedError });
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+  assert.equal(f.messages.size, 0);
+  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed"]);
 });
 
 test("registered tools route Slack actions, transfer files, and maintain a Block Kit progress card", async (t) => {
@@ -526,7 +723,10 @@ test("registered tools route Slack actions, transfer files, and maintain a Block
   assert.match(String(f.calls.at(-1)?.args.text), /Compile — OK/);
   await f.tool("progress_card", { action: "complete", ts: cardTs, title: "Build" });
   assert.equal(f.messages.get(String(cardTs)), "Build — Complete");
-  assert.equal(f.intents.find(({ status }) => status === "committed")?.runId, "run-1");
+  const committed = f.intents.filter(({ status }) => status === "committed");
+  assert.deepEqual(committed.map(({ platformReceipt }) => platformReceipt?.action), ["post", "update", "delete", "upload", "post", "update", "update"]);
+  assert.ok(committed.every(({ runId }) => runId === "run-1"));
+  assert.equal(new Set(committed.map(({ operationId }) => operationId)).size, committed.length);
 });
 
 test("credential reload disconnects the old socket and delivers with the new account", async (t) => {

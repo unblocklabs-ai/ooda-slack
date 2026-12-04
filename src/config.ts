@@ -34,6 +34,8 @@ export interface SlackConfig {
   queueMode: "steer" | "followup";
   allowBots: boolean;
   labelSenders: boolean;
+  enrichmentTimeoutMs: number;
+  rateLimitMaxWaitMs: number;
   streamEdits: boolean;
   streamThrottleMs: number;
   progressCards: boolean;
@@ -75,6 +77,12 @@ const policies = ["open", "allowlist", "disabled"] as const;
 
 export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: string): SlackConfig {
   const chatTypes = record(raw.replyToModeByChatType);
+  const enrichmentTimeoutMs = raw.enrichmentTimeoutMs ?? 10_000;
+  // Node timers cannot represent delays greater than the signed 32-bit millisecond limit.
+  if (typeof enrichmentTimeoutMs !== "number" || !Number.isInteger(enrichmentTimeoutMs)
+    || enrichmentTimeoutMs < 0 || enrichmentTimeoutMs > 2_147_483_647) {
+    throw new RangeError("Slack enrichmentTimeoutMs must be a nonnegative integer within the Node timer range");
+  }
   return {
     appToken: string(raw.appToken) ?? "",
     botToken: string(raw.botToken) ?? "",
@@ -108,6 +116,8 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     queueMode: choice(raw.queueMode, ["steer", "followup"]) ?? "steer",
     allowBots: boolean(raw.allowBots) ?? false,
     labelSenders: boolean(raw.labelSenders) ?? false,
+    enrichmentTimeoutMs,
+    rateLimitMaxWaitMs: interval(raw.rateLimitMaxWaitMs, 10_000, 2_147_483_647),
     streamEdits: boolean(raw.streamEdits) ?? true,
     streamThrottleMs: interval(raw.streamThrottleMs, 1000, 2_147_483_647),
     progressCards: boolean(raw.progressCards) ?? false,

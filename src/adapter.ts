@@ -8,12 +8,12 @@ import { routeSlackEvent, slackSessionKey, type SlackInboundEvent } from "./clas
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { downloadSlackFile } from "./files.js";
 import { markdownToSlack } from "./mrkdwn.js";
-import { boundedText, plainSection, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks } from "./outbound.js";
+import { boundedText, plainSection, postClient, postSlack, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks } from "./outbound.js";
 import { countTool, SlackReply, toolCounts, type ToolCounts } from "./reply.js";
+import { SlackMessageSlot } from "./slot.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
-const ENRICHMENT_MS = 1800;
 
 class SerialByKey {
   private readonly tails = new Map<string, Promise<void>>();
@@ -32,7 +32,7 @@ class SerialByKey {
 
 interface ChildCard {
   child: ChildRunInfo;
-  ts: string | null;
+  slot: SlackMessageSlot;
   tools: ToolCounts;
   note?: string;
   ended?: boolean;
@@ -45,15 +45,17 @@ export class SlackAdapter implements OodaMedium {
   readonly host: OodaHostContext;
   private cfg: SlackConfig;
   private web: WebClient;
+  private postWeb: WebClient;
   private socket?: SocketModeClient;
   private bot?: { userId: string; botId?: string };
   private unsubscribeChildren?: () => void;
   private readonly pending = new Set<Promise<void>>();
   private readonly senderNames = new Map<string, Promise<string>>();
+  private readonly enriching = new Map<string, { users: number; result?: ReturnType<SlackAdapter["enrich"]> }>();
   private readonly lifecycle = new SerialByKey();
   private readonly ingress = new SerialByKey();
   private readonly turns = new SerialByKey();
-  private readonly activeTurnUsers = new Map<string, string>();
+  private readonly activeTurns = new Map<string, DispatchAcceptedTurnInput>();
   private readonly childWrites = new SerialByKey();
   private readonly childCards = new Map<string, ChildCard>();
   private readonly firstReplies = new Map<string, { messageId: string; used: boolean }>();
@@ -63,6 +65,7 @@ export class SlackAdapter implements OodaMedium {
     this.host = host;
     this.cfg = normalizeSlackConfig(host.pluginConfig, host.stateDir);
     this.web = new WebClient(this.cfg.botToken);
+    this.postWeb = postClient(this.cfg.botToken);
   }
 
   get config(): SlackConfig { return this.cfg; }
@@ -94,10 +97,20 @@ export class SlackAdapter implements OodaMedium {
       }
     });
     try {
+      this.recoverIngress(this.cfg);
       await socket.start();
     } catch (error) {
       await this.disconnect().catch(() => {});
       throw error;
+    }
+  }
+
+  private recoverIngress(cfg: SlackConfig): void {
+    const pending = this.host.listPendingIngress?.("slack", { accountId: cfg.accountId }) ?? [];
+    for (const { sessionId, eventId, sessionKey, prompt, principal, recoveryMeta } of pending.toSorted((a, b) => a.seq - b.seq)) {
+      void this.track(this.turns.run(sessionId, () => this.runReply(cfg, {
+        sessionId, ingressEventId: eventId, sessionKey, prompt, principal,
+      }, recoveryMeta?.firstReplyOnly === true, recoveryMeta?.allowSilentReply === true)), "Slack pending ingress recovery failed");
     }
   }
 
@@ -114,7 +127,8 @@ export class SlackAdapter implements OodaMedium {
       await socket.disconnect();
     } finally {
       while (this.pending.size) await Promise.all(this.pending);
-      this.childCards.clear();
+      // A reconnect does not make an unconfirmed create safe to retry.
+      for (const [runId, card] of this.childCards) if (!card.slot.uncertain) this.childCards.delete(runId);
     }
   }
 
@@ -132,7 +146,9 @@ export class SlackAdapter implements OodaMedium {
       const running = Boolean(this.socket);
       if (running) await this.disconnect();
       const previousWeb = this.web;
+      const previousPostWeb = this.postWeb;
       this.web = new WebClient(next.botToken);
+      this.postWeb = postClient(next.botToken);
       this.cfg = next;
       this.senderNames.clear();
       if (!running) return;
@@ -141,6 +157,7 @@ export class SlackAdapter implements OodaMedium {
       } catch (error) {
         this.cfg = previous;
         this.web = previousWeb;
+        this.postWeb = previousPostWeb;
         await this.connect().catch(() => this.host.logger.error("Slack connection could not be restored after config reload"));
         throw error;
       }
@@ -148,7 +165,9 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private track(task: Promise<void>, description: string): Promise<void> {
-    const handled = task.catch((error: unknown) => this.host.logger.warn(description, { slackError: slackError(error) }));
+    const handled = task.catch((error: unknown) => this.host.logger.warn(description, {
+      error: error instanceof Error ? error.message : String(error), slackError: slackError(error),
+    }));
     this.pending.add(handled);
     void handled.then(() => this.pending.delete(handled));
     return handled;
@@ -166,22 +185,32 @@ export class SlackAdapter implements OodaMedium {
       return;
     }
     const { sessionKey, principal, firstReplyOnly, allowSilentReply, requiresParticipatingThread } = inbound;
-    const enriched = requiresParticipatingThread ? undefined : this.enrich(cfg, event, principal);
+    const eventKey = `slack:${event.channel}:${event.ts}`;
+    const shared = this.enriching.get(eventKey) ?? { users: 0 };
+    this.enriching.set(eventKey, shared);
+    shared.users++;
+    const enrich = () => shared.result ??= this.enrich(cfg, event, principal);
+    // Observe an eagerly started rejection until the serialized commit can await it.
+    if (!requiresParticipatingThread) void enrich().catch(() => {});
     await this.ingress.run(sessionKey, async () => {
       // A tagged root may still be enriching ahead of this reply on the same key.
       if (requiresParticipatingThread && !this.host.transcripts.getSessionByKey(sessionKey)) {
         await ack();
         return;
       }
-      const { userName, images, attachments, notes } = await (enriched ?? this.enrich(cfg, event, principal));
+      const { userName, images, attachments, notes } = await enrich();
       principal.userName = userName;
       const text = [inbound.prompt, ...notes].filter(Boolean).join("\n");
       const labeled = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
       const prompt = allowSilentReply ? `${labeled}\n\n${SILENT_REPLY_HINT}` : labeled;
       const occurredAt = Number(event.ts) * 1000;
       const receipt = this.host.commitIngress({
-        eventKey: `slack:${event.channel}:${event.ts}`, sessionKey, prompt, displayText: inbound.prompt,
+        eventKey, sessionKey, prompt, displayText: inbound.prompt,
         images, attachments, principal, occurredAt: Number.isFinite(occurredAt) ? Math.floor(occurredAt) : undefined,
+        recoveryMeta: {
+          firstReplyOnly, allowSilentReply, accountId: cfg.accountId, threadId: principal.threadId,
+          channelId: principal.channelId, messageId: principal.messageId,
+        },
       });
       // An ACK transport failure cannot undo a committed turn: retries will now see a duplicate.
       try {
@@ -194,7 +223,7 @@ export class SlackAdapter implements OodaMedium {
       const added = cfg.ackReaction ? this.react("add", event, cfg.ackReaction) : undefined;
       const work = async () => {
         if (cfg.queueMode === "steer" && !images?.length && principal.userId
-          && this.activeTurnUsers.get(sessionId) === principal.userId && this.host.isSessionRunning(sessionId)) {
+          && this.activeTurns.get(sessionId)?.principal.userId === principal.userId && this.host.isSessionRunning(sessionId)) {
           // Steer is text-only; image-bearing events need a dispatch to preserve vision input.
           const steered = await this.host.steerSession(sessionId, prompt).catch(() => {
             this.host.logger.warn("Slack live steer failed; queueing a follow-up");
@@ -212,23 +241,25 @@ export class SlackAdapter implements OodaMedium {
       void this.track(work().finally(async () => {
         if (cfg.ackReaction && await added) await this.react("remove", event, cfg.ackReaction);
       }), "Slack turn handling failed");
+    }).finally(() => {
+      if (--shared.users === 0) this.enriching.delete(eventKey);
     });
   }
 
   private async enrich(cfg: SlackConfig, event: SlackInboundEvent, principal: Principal) {
-    const signal = AbortSignal.timeout(ENRICHMENT_MS);
+    const signal = cfg.enrichmentTimeoutMs ? AbortSignal.timeout(cfg.enrichmentTimeoutMs) : new AbortController().signal;
     const name = cfg.labelSenders && principal.userId ? this.senderName(principal.userId, signal) : undefined;
     const files = await Promise.all((event.files ?? []).map(async (file) => {
       try {
         return { file: await downloadSlackFile(cfg, file, signal) };
       } catch {
-        return { unavailable: file.name ?? "unnamed file" };
+        return { unavailable: file.name ?? "unnamed file", id: file.id };
       }
     }));
     const images: InboundImage[] = [];
     const attachments: InboundAttachment[] = [];
     const notes = files.map((result) => {
-      if (!result.file) return `[Slack attachment unavailable: ${result.unavailable}]`;
+      if (!result.file) return `[Slack attachment unavailable: ${result.unavailable}${result.id ? ` (fileId: ${result.id})` : ""}]`;
       const { localPath, name, mimeType, data } = result.file;
       attachments.push({ localPath, name, mimeType });
       if (mimeType.startsWith("image/")) images.push({ data: data.toString("base64"), mimeType });
@@ -307,22 +338,22 @@ export class SlackAdapter implements OodaMedium {
     const route = () => target ??= this.replyTarget(origin, request);
     const source: DeliverySource = { sessionId };
     const reply = new SlackReply(cfg, {
-      post: async (body) => (await this.post(route(), body, undefined, source)).ts!,
-      update: async (ts, body) => { await this.writeUpdate(route(), ts, body, undefined, source); },
+      post: async (body, operationId) => (await this.post(route(), body, undefined, { ...source, operationId })).ts!,
+      update: async (ts, body) => { await this.writeUpdate(route(), ts, body); },
       delete: async (ts) => {
         const address = route();
-        await this.write(source, address, "delete", () => this.web.chat.delete({ channel: address.channelId, ts }), ts);
+        await this.write(undefined, address, "delete", () => this.web.chat.delete({ channel: address.channelId, ts }), ts);
       },
-      warn: () => this.host.logger.warn("Slack streaming reply write failed"),
+      warn: (error) => this.host.logger.warn("Slack streaming reply write failed", { error: error instanceof Error ? error.message : String(error) }),
     }, allowSilentReply);
-    const stopPresence = this.turnPresence(cfg, sessionId, origin);
+    const stopPresence = this.turnPresence(cfg, request, origin);
     try {
       let result;
       try {
         result = await this.dispatchReply(request, reply);
       } catch (error) {
         stopPresence();
-        await reply.finish("Could not complete this turn.");
+        await this.track(reply.finish("Could not complete this turn."), "Slack failure reply could not be delivered");
         throw error;
       }
       stopPresence();
@@ -335,22 +366,28 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private async dispatchReply(request: DispatchAcceptedTurnInput, reply: SlackReply) {
-    const { sessionId, principal } = request;
-    if (principal.userId) this.activeTurnUsers.set(sessionId, principal.userId);
+    const { sessionId } = request;
+    let acceptingEvents = true;
     try {
-      return await this.host.dispatchTurn({ ...request, onEvent: (event) => reply.onEvent(event) });
+      return await this.host.dispatchTurn({ ...request, onEvent: (event) => {
+        if (!acceptingEvents) return;
+        this.activeTurns.set(sessionId, request);
+        reply.onEvent(event);
+      } });
     } finally {
-      this.activeTurnUsers.delete(sessionId);
+      acceptingEvents = false;
+      if (this.activeTurns.get(sessionId) === request) this.activeTurns.delete(sessionId);
     }
   }
 
-  private turnPresence(cfg: SlackConfig, sessionId: string, origin: MediumDeliveryTarget): () => void {
+  private turnPresence(cfg: SlackConfig, request: DispatchAcceptedTurnInput, origin: MediumDeliveryTarget): () => void {
     if (!cfg.turnPresenceSec) return () => {};
+    const { sessionId } = request;
     let timer: NodeJS.Timeout | undefined;
     const arm = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
-        if (this.host.isSessionRunning(sessionId)) {
+        if (this.activeTurns.get(sessionId) === request && this.host.isSessionRunning(sessionId)) {
           void this.host.steerSession(sessionId, PRESENCE_NUDGE).catch(() => this.host.logger.warn("Slack presence nudge failed"));
         }
       }, cfg.turnPresenceSec * 1000);
@@ -377,10 +414,10 @@ export class SlackAdapter implements OodaMedium {
     return result;
   }
 
-  private post(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
-    return this.write(source, target, "post", () => this.web.chat.postMessage({
+  private post(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = this.cfg.rateLimitMaxWaitMs) {
+    return this.write(source, target, "post", () => postSlack(this.postWeb, {
       channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
-    }));
+    }, maxWaitMs));
   }
 
   private writeUpdate(target: MediumDeliveryTarget, ts: string, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
@@ -396,7 +433,8 @@ export class SlackAdapter implements OodaMedium {
     const formatted = this.cfg.formatMrkdwn && !blocks ? markdownToSlack(text) : text;
     const chunks = splitSlackText(formatted || (blocks?.length ? "Slack message" : ""));
     const posts = [];
-    for (const [index, chunk] of chunks.entries()) posts.push(await this.post(target, chunk, index === 0 ? blocks : undefined, source));
+    const maxWaitMs = chunks.length === 1 ? this.cfg.rateLimitMaxWaitMs : 0;
+    for (const [index, chunk] of chunks.entries()) posts.push(await this.post(target, chunk, index === 0 ? blocks : undefined, source, maxWaitMs));
     return posts;
   }
 
@@ -414,7 +452,7 @@ export class SlackAdapter implements OodaMedium {
 
   private spawnChild(child: ChildRunInfo): Promise<void> | void {
     if (!this.cfg.subagentCards || child.medium !== "slack" || !child.channelId || this.childCards.has(child.runId)) return;
-    const card = { child, ts: child.cardMessageId, tools: new Map() };
+    const card = { child, slot: new SlackMessageSlot(), tools: new Map() };
     this.childCards.set(child.runId, card);
     return this.renderChild(card);
   }
@@ -429,11 +467,11 @@ export class SlackAdapter implements OodaMedium {
 
   private endChild(child: ChildRunInfo): Promise<void> | void {
     if (child.medium !== "slack" || !child.channelId) return;
-    const card: ChildCard = this.childCards.get(child.runId) ?? { child, ts: child.cardMessageId, tools: new Map() };
-    if ((!this.cfg.subagentCards && !this.childCards.has(child.runId) && !card.ts) || card.ended) return;
+    const existing = this.childCards.get(child.runId);
+    if ((!this.cfg.subagentCards && !existing && !child.cardMessageId) || existing?.ended) return;
+    const card: ChildCard = existing ?? { child, slot: new SlackMessageSlot(), tools: new Map() };
     card.ended = true;
     card.child = child;
-    card.ts ??= child.cardMessageId;
     this.childCards.set(child.runId, card);
     return this.renderChild(card);
   }
@@ -451,14 +489,11 @@ export class SlackAdapter implements OodaMedium {
         if (!child.channelId) return;
         const target = { channelId: child.channelId, threadId: child.threadId };
         const source = { sessionId: child.parentSessionId, runId: child.runId };
-        if (card.ts) await this.writeUpdate(target, card.ts, text, blocks, source);
-        else {
-          const { ts } = await this.post(target, text, blocks, source);
-          if (ts) {
-            card.ts = ts;
-            this.host.children.setCardMessageId(child.runId, ts);
-          }
-        }
+        const ts = await card.slot.render(text, {
+          post: async (operationId) => (await this.post(target, text, blocks, { ...source, operationId })).ts!,
+          update: async (ts) => { await this.writeUpdate(target, ts, text, blocks); },
+        }, child.cardMessageId);
+        if (ts) this.host.children.setCardMessageId(child.runId, ts);
       } finally {
         if (ended) this.childCards.delete(child.runId);
       }
