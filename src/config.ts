@@ -44,6 +44,8 @@ export interface SlackConfig {
   streamThrottleMs: number;
   progressCards: boolean;
   subagentCards: boolean;
+  subagentCardStyle: "task_card" | "section";
+  subagentCardDelayMs: number;
   turnPresenceSec: number;
   downloadsDir: string;
 }
@@ -134,6 +136,8 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     streamThrottleMs: interval(raw.streamThrottleMs, 1000, 2_147_483_647),
     progressCards: boolean(raw.progressCards) ?? false,
     subagentCards: boolean(raw.subagentCards) ?? false,
+    subagentCardStyle: choice(raw.subagentCardStyle, ["task_card", "section"]) ?? "task_card",
+    subagentCardDelayMs: interval(raw.subagentCardDelayMs, 2500, 2_147_483_647),
     turnPresenceSec: interval(raw.turnPresenceSec, 0, 2_147_483.647),
     downloadsDir: resolve(stateDir, expandHome(string(raw.downloadsDir) ?? "slack-downloads")),
   };

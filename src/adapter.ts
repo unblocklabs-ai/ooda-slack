@@ -8,7 +8,7 @@ import { routeSlackEvent, slackSessionKey, type SlackInboundEvent } from "./clas
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { downloadSlackFile } from "./files.js";
 import { markdownToSlack } from "./mrkdwn.js";
-import { boundedText, plainSection, postClient, postSlack, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks } from "./outbound.js";
+import { boundedText, plainSection, postClient, postSlack, slackBlocks, slackError, splitSlackText, stripBasicMarkdown, taskCardBlock, writeSlack, type DeliverySource, type SlackBlocks } from "./outbound.js";
 import { countTool, SlackReply, toolCounts, type ToolCounts } from "./reply.js";
 import { SlackMessageSlot } from "./slot.js";
 
@@ -56,6 +56,8 @@ interface ChildCard {
   child: ChildRunInfo;
   slot: SlackMessageSlot;
   tools: ToolCounts;
+  revision: number;
+  fallbackSections?: boolean;
   note?: string;
   ended?: boolean;
 }
@@ -80,6 +82,7 @@ export class SlackAdapter implements OodaMedium {
   private readonly ingress = new SerialByKey();
   private readonly turns = new SerialByKey();
   private readonly activeTurns = new Map<string, DispatchAcceptedTurnInput>();
+  private readonly activeTurnDone = new Map<string, Promise<void>>();
   private readonly childWrites = new SerialByKey();
   private readonly childCards = new Map<string, ChildCard>();
   private readonly firstReplies = new Map<string, { messageId: string; used: boolean }>();
@@ -414,6 +417,9 @@ export class SlackAdapter implements OodaMedium {
   private async dispatchReply(request: DispatchAcceptedTurnInput, reply: SlackReply) {
     const { sessionId } = request;
     let acceptingEvents = true;
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => { resolveDone = resolve; });
+    this.activeTurnDone.set(sessionId, donePromise);
     try {
       return await this.host.dispatchTurn({ ...request, onEvent: (event) => {
         if (!acceptingEvents) return;
@@ -423,6 +429,8 @@ export class SlackAdapter implements OodaMedium {
     } finally {
       acceptingEvents = false;
       if (this.activeTurns.get(sessionId) === request) this.activeTurns.delete(sessionId);
+      if (this.activeTurnDone.get(sessionId) === donePromise) this.activeTurnDone.delete(sessionId);
+      resolveDone();
     }
   }
 
@@ -533,9 +541,9 @@ export class SlackAdapter implements OodaMedium {
 
   private spawnChild(child: ChildRunInfo): Promise<void> | void {
     if (!this.cfg.subagentCards || child.medium !== "slack" || !child.channelId || this.childCards.has(child.runId)) return;
-    const card = { child, slot: new SlackMessageSlot(), tools: new Map() };
+    const card: ChildCard = { child, slot: new SlackMessageSlot(), tools: new Map(), revision: 0 };
     this.childCards.set(child.runId, card);
-    return this.renderChild(card);
+    return this.renderChild(card, true);
   }
 
   private progressChild(event: Extract<ChildLifecycleEvent, { type: "progress" }>): Promise<void> | void {
@@ -550,29 +558,65 @@ export class SlackAdapter implements OodaMedium {
     if (child.medium !== "slack" || !child.channelId) return;
     const existing = this.childCards.get(child.runId);
     if ((!this.cfg.subagentCards && !existing && !child.cardMessageId) || existing?.ended) return;
-    const card: ChildCard = existing ?? { child, slot: new SlackMessageSlot(), tools: new Map() };
+    const card: ChildCard = existing ?? { child, slot: new SlackMessageSlot(), tools: new Map(), revision: 0 };
     card.ended = true;
     card.child = child;
     this.childCards.set(child.runId, card);
     return this.renderChild(card);
   }
 
-  private renderChild(card: ChildCard): Promise<void> {
+  private renderChild(card: ChildCard, initialSpawn = false): Promise<void> {
     const { child, tools, note, ended } = card;
-    const heading = `${boundedText(child.label, 180)} — ${child.status}`;
+    const status: "in_progress" | "complete" | "error" = !ended && child.status === "running"
+      ? "in_progress"
+      : child.status === "completed" ? "complete" : "error";
+    const title = boundedText(child.label || "Background task", 180);
     const counts = tools.size ? `Tools: ${boundedText(toolCounts(tools), 650)}` : "";
-    const summary = ended ? child.resultText || child.error : note;
-    const body = [counts, summary ? boundedText(summary, 1400) : ""].filter(Boolean).join("\n");
-    const blocks = [plainSection(heading), ...(body ? [plainSection(body)] : [])];
-    const text = [heading, body].filter(Boolean).join("\n");
+    const details = [counts, note].filter(Boolean).join("\n");
+    const rawOutcome = ended ? (child.status === "completed" ? child.resultText : child.error || "Stopped") : undefined;
+    const output = rawOutcome ? boundedText(stripBasicMarkdown(rawOutcome).trim(), 320) : undefined;
+    const fallbackHeading = `${title} — ${child.status}`;
+    const fallbackBody = [counts, ended ? output : note].filter(Boolean).join("\n");
+    const fallbackBlocks: SlackBlocks = [plainSection(fallbackHeading), ...(fallbackBody ? [plainSection(fallbackBody)] : [])];
+    const text = [fallbackHeading, fallbackBody].filter(Boolean).join("\n");
     return this.track(this.childWrites.run(child.runId, async () => {
       try {
         if (!child.channelId) return;
+        // Let a fast parent Mouth ack finish posting first so the task card lands cleanly below it.
+        if (initialSpawn && card.revision === 0 && !child.cardMessageId && this.cfg.subagentCardDelayMs > 0) {
+          const parentDone = this.activeTurnDone.get(child.parentSessionId);
+          if (parentDone) {
+            await Promise.race([parentDone, new Promise((resolve) => setTimeout(resolve, this.cfg.subagentCardDelayMs).unref())]);
+          }
+        }
+        const useSections = card.fallbackSections || this.cfg.subagentCardStyle === "section";
+        const buildBlocks = (): SlackBlocks => useSections
+          ? fallbackBlocks
+          : [taskCardBlock({
+              taskId: child.runId,
+              blockId: `${child.runId}:${++card.revision}`,
+              title,
+              status,
+              details: details || undefined,
+              output,
+            })];
         const target = { channelId: child.channelId, threadId: child.threadId };
         const source = { sessionId: child.parentSessionId, runId: child.runId };
+        const sendWithFallback = async <T>(fn: (blocks: SlackBlocks) => Promise<T>): Promise<T> => {
+          try {
+            return await fn(buildBlocks());
+          } catch (err) {
+            const code = slackError(err);
+            if (!card.fallbackSections && (code === "invalid_blocks" || code === "invalid_blocks_format")) {
+              card.fallbackSections = true;
+              return await fn(fallbackBlocks);
+            }
+            throw err;
+          }
+        };
         const ts = await card.slot.render(text, {
-          post: async (operationId) => (await this.post(target, text, blocks, { ...source, operationId })).ts!,
-          update: async (ts) => { await this.writeUpdate(target, ts, text, blocks); },
+          post: async (operationId) => (await sendWithFallback((blocks) => this.post(target, text, blocks, { ...source, operationId }))).ts!,
+          update: async (ts) => { await sendWithFallback((blocks) => this.writeUpdate(target, ts, text, blocks)); },
         }, child.cardMessageId);
         if (ts) this.host.children.setCardMessageId(child.runId, ts);
       } finally {

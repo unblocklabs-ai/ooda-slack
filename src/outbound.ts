@@ -30,6 +30,38 @@ export function plainSection(text: string): SlackBlocks[number] {
   return { type: "section", text: { type: "plain_text", text: boundedText(text, 3000) } };
 }
 
+export function stripBasicMarkdown(text: string): string {
+  return text
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/__(.+?)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)");
+}
+
+export function taskCardBlock(input: {
+  taskId: string;
+  blockId: string;
+  title: string;
+  status: "in_progress" | "complete" | "error";
+  details?: string;
+  output?: string;
+}): SlackBlocks[number] {
+  const richText = (text: string) => ({
+    type: "rich_text",
+    elements: [{ type: "rich_text_section", elements: [{ type: "text", text: boundedText(text, 2800) }] }],
+  });
+  const block: Record<string, unknown> = {
+    type: "task_card",
+    block_id: boundedText(input.blockId, 255),
+    task_id: boundedText(input.taskId, 255),
+    title: boundedText(input.title, 180),
+    status: input.status,
+  };
+  if (input.details?.trim()) block.details = richText(input.details.trim());
+  if (input.output?.trim()) block.output = richText(input.output.trim());
+  return block as unknown as SlackBlocks[number];
+}
+
 export function slackBlocks(value: unknown): SlackBlocks {
   if (!Array.isArray(value) || !value.every((block: unknown): block is SlackBlocks[number] =>
     typeof block === "object" && block !== null && "type" in block && typeof block.type === "string")) {
