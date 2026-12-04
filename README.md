@@ -15,6 +15,8 @@ Set `appToken` and `botToken` in the host's `ooda-slack` plugin config. DMs and 
 
 Reply mode precedence is exact channel → `channels["*"]` → `replyToModeByChatType` → `replyToMode` (default `all`). `all` threads every implicit reply to a new message, `first` threads the first logical reply, and `off` leaves replies to new messages at top level. Existing threads and explicit tool targets are preserved. The ingress session key uses the original thread or the selected root message, not the number of replies sent.
 
+With `streamEdits` on and `progressCards` off, threaded replies use Slack native streaming by default. Set `nativeStreaming: false` to use message edits instead. `streamBufferSize` defaults to 20 characters; `0` uses the Slack SDK default. A rejected stream falls back to a regular message if Slack hasn't received any reply text.
+
 Ingress commits through the host before ACK. On startup, an SDK 1.1 host can provide queued ingress for Slack to dispatch in session order without ACKing again. Reply segments and automatic subagent cards record one create intent each; explicit tool writes record their own intents. Host calls to `deliver` can record an intent only when the target resolves to an existing session.
 
 `enrichmentTimeoutMs` defaults to 10,000 (0 disables the deadline). Unavailable attachments include their Slack file ID when present so they can be retried with `message download-file`.

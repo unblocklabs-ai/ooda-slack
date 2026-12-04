@@ -42,6 +42,8 @@ export interface SlackConfig {
   initialHistoryLimit: number;
   rateLimitMaxWaitMs: number;
   streamEdits: boolean;
+  nativeStreaming: boolean;
+  streamBufferSize: number;
   streamThrottleMs: number;
   progressCards: boolean;
   subagentCards: boolean;
@@ -138,6 +140,8 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     initialHistoryLimit: nonnegativeInteger(raw.initialHistoryLimit) ?? 0,
     rateLimitMaxWaitMs: interval(raw.rateLimitMaxWaitMs, 10_000, 2_147_483_647),
     streamEdits: boolean(raw.streamEdits) ?? true,
+    nativeStreaming: boolean(raw.nativeStreaming) ?? true,
+    streamBufferSize: nonnegativeInteger(raw.streamBufferSize) ?? 20,
     streamThrottleMs: interval(raw.streamThrottleMs, 1000, 2_147_483_647),
     progressCards: boolean(raw.progressCards) ?? false,
     subagentCards: boolean(raw.subagentCards) ?? false,

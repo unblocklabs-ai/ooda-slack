@@ -8,7 +8,7 @@ import { routeSlackEvent, slackSessionKey, type SlackInboundEvent } from "./clas
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { downloadSlackFile } from "./files.js";
 import { markdownToSlack } from "./mrkdwn.js";
-import { boundedText, plainSection, postClient, postSlack, slackBlocks, slackError, splitSlackText, stripBasicMarkdown, taskCardBlock, writeSlack, type DeliverySource, type SlackBlocks } from "./outbound.js";
+import { beginSlackWrite, boundedText, plainSection, postClient, postSlack, slackBlocks, slackError, splitSlackText, stripBasicMarkdown, taskCardBlock, writeSlack, type DeliverySource, type SlackBlocks } from "./outbound.js";
 import { countTool, SlackReply, toolCounts, type ToolCounts } from "./reply.js";
 import { SlackMessageSlot } from "./slot.js";
 
@@ -84,7 +84,7 @@ export class SlackAdapter implements OodaMedium {
   private postWeb: WebClient;
   private userWeb?: WebClient;
   private socket?: SocketModeClient;
-  private bot?: { userId: string; botId?: string };
+  private bot?: { userId: string; botId?: string; teamId?: string };
   private unsubscribeChildren?: () => void;
   private readonly pending = new Set<Promise<void>>();
   private readonly senderNames = new Map<string, Promise<string>>();
@@ -128,7 +128,7 @@ export class SlackAdapter implements OodaMedium {
     if (!auth.ok || !auth.user_id) throw new Error("Slack auth.test did not return the bot user ID");
     const socket = new SocketModeClient({ appToken: this.cfg.appToken });
     if (this.dmShutdown.signal.aborted) this.dmShutdown = new AbortController();
-    this.bot = { userId: auth.user_id, botId: auth.bot_id };
+    this.bot = { userId: auth.user_id, botId: auth.bot_id, teamId: auth.team_id };
     this.socket = socket;
     socket.on("message", this.onSocketEvent);
     socket.on("app_mention", this.onSocketEvent);
@@ -402,7 +402,20 @@ export class SlackAdapter implements OodaMedium {
     let target: MediumDeliveryTarget | undefined;
     const route = () => target ??= this.replyTarget(origin, request);
     const source: DeliverySource = { sessionId };
+    const { postWeb } = this;
+    const teamId = this.bot?.teamId;
     const reply = new SlackReply(cfg, {
+      nativeStream: cfg.nativeStreaming && cfg.streamEdits && !cfg.progressCards && origin.threadId ? () => {
+        const address = route();
+        if (!address.threadId) return;
+        this.assertAccount(address, cfg.accountId);
+        const streamer = postWeb.chatStream({
+          channel: address.channelId, thread_ts: address.threadId,
+          recipient_team_id: teamId, recipient_user_id: principal.userId,
+          buffer_size: cfg.streamBufferSize || undefined,
+        });
+        return { streamer, record: beginSlackWrite(this.host, source, { ...address, accountId: cfg.accountId }, "post") };
+      } : undefined,
       post: async (body, operationId) => (await this.post(route(), body, undefined, { ...source, operationId })).ts!,
       update: async (ts, body) => { await this.writeUpdate(route(), ts, body); },
       delete: async (ts) => {

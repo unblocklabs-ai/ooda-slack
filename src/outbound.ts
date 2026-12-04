@@ -92,6 +92,21 @@ export interface DeliverySource {
   operationId?: string;
 }
 
+type SlackWriteAction = "post" | "update" | "delete" | "upload";
+
+export function beginSlackWrite(host: OodaHostContext, source: DeliverySource, target: MediumDeliveryTarget, action: SlackWriteAction, messageId?: string) {
+  const intent = { sessionId: source.sessionId, operationId: source.operationId ?? randomUUID(), medium: "slack", target };
+  host.recordOutboundIntent({ ...intent, runId: source.runId, status: "in_flight", platformReceipt: { action, messageId } });
+  return (status: "committed" | "failed" | "unknown", ts = messageId, error?: string) => {
+    try {
+      host.recordOutboundIntent({ ...intent, runId: source.runId, status, platformReceipt: { action, messageId: ts, ...(error ? { error } : {}) } });
+    } catch {
+      // Don't retry a potentially successful Slack write because recording its receipt failed.
+      host.logger.warn("Slack outbound receipt could not be recorded", { operationId: intent.operationId, status });
+    }
+  };
+}
+
 export class SlackPostUncertainError extends Error {
   constructor(cause: unknown) {
     super("Slack message may already exist; do not resend", { cause });
@@ -123,42 +138,30 @@ export async function writeSlack<T extends WebAPICallResult>(
   host: OodaHostContext,
   source: DeliverySource | undefined,
   target: MediumDeliveryTarget,
-  action: "post" | "update" | "delete" | "upload",
+  action: SlackWriteAction,
   call: () => Promise<T>,
   messageId?: string,
 ): Promise<T> {
-  const intent = source && {
-    sessionId: source.sessionId, runId: source.runId, operationId: source.operationId ?? randomUUID(), medium: "slack", target,
-  };
-  const record = (status: "committed" | "failed" | "unknown", platformReceipt: Record<string, unknown>) => {
-    if (!intent) return;
-    try {
-      host.recordOutboundIntent({ ...intent, status, platformReceipt });
-    } catch {
-      // Don't retry a potentially successful Slack write because recording its receipt failed.
-      host.logger.warn("Slack outbound receipt could not be recorded", { operationId: intent.operationId, status });
-    }
-  };
-  if (intent) host.recordOutboundIntent({ ...intent, status: "in_flight", platformReceipt: { action, messageId } });
+  const record = source && beginSlackWrite(host, source, target, action, messageId);
   let response: T;
   try {
     response = await call();
   } catch (error) {
     const rejected = typeof error === "object" && error !== null && "code" in error
       && (error.code === ErrorCode.PlatformError || error.code === ErrorCode.RateLimitedError);
-    record(rejected ? "failed" : "unknown", { action, messageId, error: slackError(error) });
+    record?.(rejected ? "failed" : "unknown", messageId, slackError(error));
     if (!rejected && action === "post") throw new SlackPostUncertainError(error);
     throw error;
   }
   if (!response.ok) {
-    record("failed", { action, messageId, error: response.error });
+    record?.("failed", messageId, response.error);
     throw new Error(response.error ?? "Slack write failed");
   }
   const ts = "ts" in response && typeof response.ts === "string" ? response.ts : messageId;
   if (action === "post" && !ts) {
-    record("unknown", { action });
+    record?.("unknown");
     throw new SlackPostUncertainError(new Error("Slack postMessage did not return a message timestamp"));
   }
-  record("committed", { action, messageId: ts });
+  record?.("committed", ts);
   return response;
 }

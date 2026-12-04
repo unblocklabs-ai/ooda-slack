@@ -72,7 +72,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     const override = await controls.slack(method, args);
     if (override) return override;
     switch (method) {
-      case "auth.test": return { ok: true, user_id: "UBOT", bot_id: "BSELF" };
+      case "auth.test": return { ok: true, user_id: "UBOT", bot_id: "BSELF", team_id: "TWORKSPACE" };
       case "users.info": return { ok: true, user: { profile: { display_name: "  Avery  Lee " } } };
       case "users.list": return { ok: true, members: [{ id: "U123" }] };
       case "chat.postMessage": {
@@ -549,7 +549,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
 });
 
 test("finish never reposts a streamed segment Slack may have accepted", async (t) => {
-  const f = fixture(t);
+  const f = fixture(t, { nativeStreaming: false });
   const turn = gate();
   f.controls.slack = async (method, args) => {
     if (method !== "chat.postMessage") return;
@@ -575,7 +575,7 @@ test("finish never reposts a streamed segment Slack may have accepted", async (t
 });
 
 test("silent turns are nudged in the active session, and noReply clears a streamed draft", async (t) => {
-  const f = fixture(t, { turnPresenceSec: 0.025 });
+  const f = fixture(t, { nativeStreaming: false, turnPresenceSec: 0.025 });
   const finish = gate();
   f.controls.dispatch = async (input) => {
     input.onEvent?.({ type: "delta", text: "draft" });
@@ -594,6 +594,128 @@ test("silent turns are nudged in the active session, and noReply clears a stream
   await f.medium.stop();
   assert.equal(f.messages.size, 0);
   assert.equal(f.steers.length, 1);
+});
+
+test("native DM streaming serializes raw markdown and commits the finalized reply without progress footers", async (t) => {
+  const f = fixture(t, { progressCards: false, subagentCards: true, streamThrottleMs: 60_000 });
+  const start = gate();
+  const turn = gate();
+  const first = "**Looking up your order**";
+  const next = "\n\n[Order details](https://example.com/order)";
+  const tail = "\n\nAll set.";
+  const ts = "1725550001.000001";
+  const threadTs = "1725550000.000001";
+  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream") {
+      await start.promise;
+      return { ok: true, ts };
+    }
+    if (method === "chat.appendStream") return { ok: true, ts };
+    if (method === "chat.stopStream") return { ok: true, message: { ts } };
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "tool_start", toolCallId: "lookup", toolName: "lookup", args: {} });
+    input.onEvent?.({ type: "delta", text: first });
+    await turn.promise;
+    return done(input, first + next + tail);
+  };
+  await f.start();
+  try {
+    await f.emit(event(threadTs, { channel: "D123" }));
+    await until(() => writes().length === 1);
+    const update = f.dispatches[0].onEvent;
+    update?.({ type: "delta", text: next.slice(0, 3) });
+    update?.({ type: "tool_end", toolCallId: "lookup", toolName: "lookup", isError: false, durationMs: 1 });
+    update?.({ type: "delta", text: next.slice(3) });
+    await delay(10);
+    assert.deepEqual(writes().map(({ method }) => method), ["chat.startStream"]);
+    start.resolve();
+    await until(() => writes().some(({ method }) => method === "chat.appendStream"));
+  } finally {
+    start.resolve();
+    turn.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual(writes().map(({ method }) => method), ["chat.startStream", "chat.appendStream", "chat.stopStream"]);
+  const [opened, appended, stopped] = writes().map(({ args }) => args);
+  assert.equal(opened.channel, "D123");
+  assert.equal(opened.thread_ts, threadTs);
+  assert.equal(opened.recipient_team_id, "TWORKSPACE");
+  assert.equal(opened.recipient_user_id, "U123");
+  assert.equal(appended.ts, ts);
+  assert.equal(stopped.ts, ts);
+  assert.deepEqual([opened.chunks, appended.chunks, stopped.chunks], [first, next, tail].map((text) => [{ type: "markdown_text", text }]));
+  assert.deepEqual(f.intents.map(({ status, platformReceipt }) => [status, platformReceipt?.messageId]), [["in_flight", undefined], ["committed", ts]]);
+  assert.equal(f.intents[0].operationId, f.intents[1].operationId);
+  assert.equal(f.intents[1].sessionId, f.dispatches[0].sessionId);
+  assert.equal(f.intents[1].runId, "run-1");
+  assert.deepEqual(f.intents[1].target, { channelId: "D123", threadId: threadTs, accountId: "default" });
+  assert.deepEqual(f.warnings, []);
+});
+
+for (const stage of ["start", "stop"] as const) {
+  test(`native ${stage} rejection before text delivery falls back to one complete message`, async (t) => {
+    // 0 keeps this short draft in the SDK buffer until stop(), which starts an empty stream.
+    const f = fixture(t, { streamBufferSize: stage === "start" ? 20 : 0 });
+    const streamFactory = t.mock.method(WebClient.prototype, "chatStream");
+    const turn = gate();
+    const draft = "**Draft streamed reply**";
+    f.controls.slack = async (method, args) => {
+      if (method === `chat.${stage}Stream`) throw slackPlatformError("missing_scope");
+      if (method === "chat.startStream") {
+        assert.equal(args.chunks, undefined, "SDK default buffer must not flush the short draft");
+        f.messages.set("empty-stream", "");
+        return { ok: true, ts: "empty-stream" };
+      }
+    };
+    f.controls.dispatch = async (input) => {
+      input.onEvent?.({ type: "delta", text: draft });
+      await turn.promise;
+      return done(input, `${draft} and final tail`);
+    };
+    await f.start();
+    try {
+      await f.emit();
+      await until(() => stage === "start" ? f.intents.some(({ status }) => status === "failed") : streamFactory.mock.callCount());
+      assert.equal(f.messages.size, 0);
+    } finally {
+      turn.resolve();
+    }
+    await f.medium.stop();
+    const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
+    assert.deepEqual(writes.map(({ method }) => method), ["chat.startStream", ...(stage === "stop" ? ["chat.stopStream", "chat.delete"] : []), "chat.postMessage"]);
+    assert.equal(writes.at(-1)?.args.text, "*Draft streamed reply* and final tail");
+    assert.deepEqual([...f.messages.values()], ["*Draft streamed reply* and final tail"]);
+    assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed", "in_flight", "committed"]);
+    assert.equal(f.intents[1].platformReceipt?.error, "missing_scope");
+    assert.deepEqual(f.warnings, []);
+  });
+}
+
+test("a native stop with a lost acknowledgement never reposts an already visible reply", async (t) => {
+  const f = fixture(t, { streamBufferSize: 1 });
+  const turn = gate();
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream") return { ok: true, ts: "visible-reply" };
+    if (method === "chat.stopStream") throw new Error("connection lost after Slack accepted the final reply");
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Reply" });
+    await turn.promise;
+    return done(input, "Reply");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.calls.some(({ method }) => method === "chat.startStream"));
+  } finally {
+    turn.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), ["chat.startStream", "chat.stopStream"]);
+  assert.deepEqual(f.intents.map(({ status, platformReceipt }) => [status, platformReceipt?.messageId]), [["in_flight", undefined], ["unknown", "visible-reply"]]);
+  assert.deepEqual(f.warnings, ["Slack streaming reply write failed"]);
 });
 
 function researchChild(): ChildRunInfo {
@@ -1050,7 +1172,8 @@ test("a channel can opt into thread history and a timed-out fetch still commits 
 });
 
 test("participating thread wakes without re-tagging and NO_REPLY stays completely quiet without flashing", async (t) => {
-  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true, streamEdits: true, streamThrottleMs: 1, ackReaction: "eyes" });
+  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true, streamBufferSize: 1, ackReaction: "eyes" });
+  const streamFactory = t.mock.method(WebClient.prototype, "chatStream");
   f.controls.dispatch = async (input) => {
     if (input.prompt.includes("ignore this banter")) {
       const wrapped = input.prompt.includes("wrapped");
@@ -1086,4 +1209,5 @@ test("participating thread wakes without re-tagging and NO_REPLY stays completel
   await f.emit(event("10.5", { thread_ts: "10.2", text: "another untagged reply" }));
   await f.medium.stop();
   assert.equal(f.dispatches.length, 3);
+  assert.equal(streamFactory.mock.callCount(), 0, "silent and single-shot replies must not construct a stream");
 });
