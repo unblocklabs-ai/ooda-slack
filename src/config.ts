@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
 import type { ChatType } from "@unblocklabs/ooda-sdk";
 
 export type SlackChatType = Exclude<ChatType, "internal">;
@@ -34,13 +35,14 @@ export interface SlackConfig {
   replyToModeByChatType: Partial<Record<SlackChatType, ReplyToMode>>;
   ackReaction?: string;
   formatMrkdwn: boolean;
-  queueMode: "steer" | "followup";
   allowBots: boolean;
   labelSenders: boolean;
+  nameCacheMax: number;
   enrichmentTimeoutMs: number;
   dmOpenTimeoutMs: number;
   initialHistoryLimit: number;
   rateLimitMaxWaitMs: number;
+  rateLimitMaxAttempts: number;
   streamEdits: boolean;
   nativeStreaming: boolean;
   streamBufferSize: number;
@@ -49,8 +51,13 @@ export interface SlackConfig {
   subagentCards: boolean;
   subagentCardStyle: "task_card" | "section";
   subagentCardDelayMs: number;
+  taskCardTitleMaxChars: number;
+  taskCardOutputMaxChars: number;
+  taskCardBodyMaxChars: number;
   turnPresenceSec: number;
   downloadsDir: string;
+  downloadMaxBytes: number;
+  toolDownloadTimeoutMs: number;
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -73,21 +80,15 @@ function list(value: unknown): string[] | undefined {
   return Array.isArray(value) ? value.map(string).filter((entry) => entry !== undefined) : undefined;
 }
 
-function interval(value: unknown, fallback: number, max: number): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(value, max) : fallback;
-}
-
-function nonnegativeInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
-}
-
-function timeoutMs(value: unknown, fallback: number, field: string): number {
-  const delay = nonnegativeInteger(value ?? fallback);
-  // Node timers cannot represent delays greater than the signed 32-bit millisecond limit.
-  if (delay === undefined || delay > 2_147_483_647) {
-    throw new RangeError(`Slack ${field} must be a nonnegative integer within the Node timer range`);
+function budget(value: unknown, field: string, max = Number.MAX_SAFE_INTEGER, fractional = false): number {
+  if (typeof value === "string" && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
+    value = Number(value);
   }
-  return delay;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > max
+    || (!fractional && !Number.isSafeInteger(value))) {
+    throw new RangeError(`Slack ${field} must be a ${fractional ? "number" : "whole number"} between 0 and ${max}`);
+  }
+  return value;
 }
 
 export function expandHome(value: string): string {
@@ -99,6 +100,9 @@ const policies = ["open", "allowlist", "disabled"] as const;
 
 export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: string): SlackConfig {
   const chatTypes = record(raw.replyToModeByChatType);
+  const number = (field: string, fallback: number, max?: number, fractional?: boolean) =>
+    budget(raw[field] ?? fallback, field, max, fractional);
+  const timer = (field: string, fallback: number) => number(field, fallback, MAX_TIMER_MS);
   return {
     appToken: string(raw.appToken) ?? "",
     botToken: string(raw.botToken) ?? "",
@@ -121,7 +125,8 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
         allowBots: boolean(rule.allowBots),
         allowFrom: list(rule.allowFrom),
         replyToMode: choice(rule.replyToMode, modes),
-        initialHistoryLimit: nonnegativeInteger(rule.initialHistoryLimit),
+        initialHistoryLimit: rule.initialHistoryLimit == null ? undefined
+          : budget(rule.initialHistoryLimit, `channels.${channel}.initialHistoryLimit`, Number.MAX_SAFE_INTEGER - 2),
       }];
     })),
     replyToMode: choice(raw.replyToMode, modes) ?? "all",
@@ -132,22 +137,28 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     },
     ackReaction: string(raw.ackReaction)?.replace(/^:|:$/g, "") || undefined,
     formatMrkdwn: boolean(raw.formatMrkdwn) ?? true,
-    queueMode: choice(raw.queueMode, ["steer", "followup"]) ?? "steer",
     allowBots: boolean(raw.allowBots) ?? false,
     labelSenders: boolean(raw.labelSenders) ?? false,
-    enrichmentTimeoutMs: timeoutMs(raw.enrichmentTimeoutMs, 10_000, "enrichmentTimeoutMs"),
-    dmOpenTimeoutMs: timeoutMs(raw.dmOpenTimeoutMs, 15_000, "dmOpenTimeoutMs"),
-    initialHistoryLimit: nonnegativeInteger(raw.initialHistoryLimit) ?? 0,
-    rateLimitMaxWaitMs: interval(raw.rateLimitMaxWaitMs, 10_000, 2_147_483_647),
+    nameCacheMax: number("nameCacheMax", 1000),
+    enrichmentTimeoutMs: timer("enrichmentTimeoutMs", 10_000),
+    dmOpenTimeoutMs: timer("dmOpenTimeoutMs", 15_000),
+    initialHistoryLimit: number("initialHistoryLimit", 0, Number.MAX_SAFE_INTEGER - 2),
+    rateLimitMaxWaitMs: timer("rateLimitMaxWaitMs", 10_000),
+    rateLimitMaxAttempts: number("rateLimitMaxAttempts", 3),
     streamEdits: boolean(raw.streamEdits) ?? true,
     nativeStreaming: boolean(raw.nativeStreaming) ?? true,
-    streamBufferSize: nonnegativeInteger(raw.streamBufferSize) ?? 20,
-    streamThrottleMs: interval(raw.streamThrottleMs, 1000, 2_147_483_647),
+    streamBufferSize: number("streamBufferSize", 20),
+    streamThrottleMs: timer("streamThrottleMs", 1000),
     progressCards: boolean(raw.progressCards) ?? false,
     subagentCards: boolean(raw.subagentCards) ?? false,
     subagentCardStyle: choice(raw.subagentCardStyle, ["task_card", "section"]) ?? "task_card",
-    subagentCardDelayMs: interval(raw.subagentCardDelayMs, 2500, 2_147_483_647),
-    turnPresenceSec: interval(raw.turnPresenceSec, 0, 2_147_483.647),
+    subagentCardDelayMs: timer("subagentCardDelayMs", 2500),
+    taskCardTitleMaxChars: number("taskCardTitleMaxChars", 180),
+    taskCardOutputMaxChars: number("taskCardOutputMaxChars", 320),
+    taskCardBodyMaxChars: number("taskCardBodyMaxChars", 2800),
+    turnPresenceSec: number("turnPresenceSec", 0, MAX_TIMER_MS / 1000, true),
     downloadsDir: resolve(stateDir, expandHome(string(raw.downloadsDir) ?? "slack-downloads")),
+    downloadMaxBytes: number("downloadMaxBytes", 25 * 1024 * 1024),
+    toolDownloadTimeoutMs: timer("toolDownloadTimeoutMs", 30_000),
   };
 }

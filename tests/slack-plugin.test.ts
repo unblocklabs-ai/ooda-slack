@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
 import { SocketModeClient } from "@slack/socket-mode";
 import { ErrorCode, WebClient, type WebAPICallResult, type WebAPIRateLimitedError } from "@slack/web-api";
+import { MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
 import type {
   ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
   OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, ToolCallContext,
@@ -310,6 +311,35 @@ test("classifies a deterministic DM, channel or group route; per-channel mode ov
   }
 });
 
+test("numeric Slack config rejects bad budgets by field and preserves zero", () => {
+  const defaults = normalizeSlackConfig({}, stateDir);
+  const unset = normalizeSlackConfig({ enrichmentTimeoutMs: null, dmOpenTimeoutMs: null }, stateDir);
+  assert.equal(unset.enrichmentTimeoutMs, defaults.enrichmentTimeoutMs);
+  assert.equal(unset.dmOpenTimeoutMs, defaults.dmOpenTimeoutMs);
+  const interpolated = normalizeSlackConfig({
+    dmOpenTimeoutMs: " 25 ", rateLimitMaxAttempts: "0", turnPresenceSec: "0.025",
+    channels: { C123: { initialHistoryLimit: "42" }, C456: { initialHistoryLimit: null } },
+  }, stateDir);
+  assert.equal(interpolated.dmOpenTimeoutMs, 25);
+  assert.equal(interpolated.rateLimitMaxAttempts, 0);
+  assert.equal(interpolated.turnPresenceSec, 0.025);
+  assert.equal(interpolated.channels.C123.initialHistoryLimit, 42);
+  assert.equal(interpolated.channels.C456.initialHistoryLimit, undefined);
+  for (const [field, value] of [
+    ["enrichmentTimeoutMs", "abc"], ["dmOpenTimeoutMs", " "], ["streamThrottleMs", "-1"],
+    ["rateLimitMaxWaitMs", String(MAX_TIMER_MS + 1)], ["subagentCardDelayMs", "0.5"],
+    ["toolDownloadTimeoutMs", Infinity], ["turnPresenceSec", NaN], ["streamBufferSize", -1],
+    ["initialHistoryLimit", -1], ["downloadMaxBytes", -1], ["rateLimitMaxAttempts", 1.5],
+    ["nameCacheMax", -1], ["taskCardTitleMaxChars", -1], ["taskCardOutputMaxChars", -1], ["taskCardBodyMaxChars", -1],
+  ] as const) {
+    assert.throws(() => normalizeSlackConfig({ [field]: value }, stateDir), { name: "RangeError", message: new RegExp(field) });
+    assert.equal(normalizeSlackConfig({ [field]: 0 }, stateDir)[field], 0);
+  }
+  assert.throws(() => normalizeSlackConfig({ channels: { C123: { initialHistoryLimit: -1 } } }, stateDir),
+    /channels\.C123\.initialHistoryLimit/);
+  assert.equal(normalizeSlackConfig({ turnPresenceSec: 0.025 }, stateDir).turnPresenceSec, 0.025);
+});
+
 test("allowlists and mention gates filter before commit; reload permits other bots but never self", async (t) => {
   const f = fixture(t, { dmPolicy: "allowlist", groupPolicy: "allowlist", allowFrom: ["slack:<@U123>"] });
   await f.start();
@@ -401,38 +431,45 @@ test("a timed-out attachment leaves a recoverable file ID in the dispatched prom
   assert.match(f.dispatches[0].prompt, /\[Slack attachment unavailable: slow\.txt \(fileId: FSLOW\)\]/);
 });
 
-test("steer uses the committed session ID; false and followup queue without starting overlapping turns", async (t) => {
-  const f = fixture(t, { replyToMode: "off", ackReaction: "eyes" });
+test("a committed follow-up is dispatched once by receipt and is not recovered on reconnect", async (t) => {
+  const f = fixture(t, { replyToMode: "off", queueMode: "steer" });
   const hold = gate();
-  t.after(() => hold.resolve());
-  f.controls.steer = (text) => text === "interrupt";
+  const settled = new Set<string>();
+  f.host.listPendingIngress = () => [...f.committed.entries()].flatMap(([key, input], index) => {
+    const eventId = f.receipts.get(key)!;
+    if (settled.has(eventId)) return [];
+    return [{
+      ...input, eventId, sessionId: `session:${input.sessionKey}`, seq: index + 1,
+      conversationId: "conversation", occurredAt: input.occurredAt ?? 0,
+    }];
+  });
+  f.controls.steer = () => true;
   f.controls.dispatch = async (input) => {
     if (input.prompt === "hold") {
       input.onEvent?.({ type: "status", text: "Working" });
       await hold.promise;
     }
+    if (input.ingressEventId) settled.add(input.ingressEventId);
     return done(input);
   };
-  f.controls.slack = async (method) => method === "reactions.add" ? { ok: false, error: "missing_scope" } : undefined;
   await f.start();
   try {
-    f.emit(event("1.0", { text: "hold" }));
+    await f.emit(event("1.0", { text: "hold" }));
     await until(() => f.dispatches.length === 1);
-    f.emit(event("2.0", { text: "interrupt" }));
-    f.emit(event("3.0", { text: "fallback" }));
-    await until(() => f.steers.length === 2);
-    assert.deepEqual(f.steers, [[f.dispatches[0].sessionId, "interrupt"], [f.dispatches[0].sessionId, "fallback"]]);
-    await f.reload({ queueMode: "followup" });
-    f.emit(event("4.0", { text: "followup" }));
-    await until(() => f.log.filter((e) => e === "ack").length === 4);
+    await f.emit(event("2.0", { text: "follow-up" }));
     assert.equal(f.dispatches.length, 1);
   } finally {
     hold.resolve();
   }
-  await until(() => f.dispatches.length === 3);
-  assert.equal(f.steers.length, 2);
-  assert.deepEqual(f.dispatches.map(({ prompt }) => prompt), ["hold", "fallback", "followup"]);
-  assert.equal(f.warnings.length, 0);
+  await f.medium.stop();
+  const beforeReconnect = f.dispatches.length;
+  await f.start();
+  await f.medium.stop();
+  assert.equal(f.dispatches.length, beforeReconnect, "reconnect replayed live ingress");
+  assert.deepEqual(f.dispatches.map(({ prompt, ingressEventId }) => [prompt, ingressEventId]), [
+    ["hold", f.receipts.get("slack:C123:1.0")], ["follow-up", f.receipts.get("slack:C123:2.0")],
+  ]);
+  assert.deepEqual(f.steers, []);
 });
 
 test("another sender in the same thread queues a turn under their own principal instead of live steering", async (t) => {
@@ -524,6 +561,8 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     const edit = f.calls.find(({ method }) => method === "chat.update");
     assert.equal(edit?.args.text, "*hello* and done\n\nCompleted: lookup ×1");
     assert.ok(edit && edit.at - releasedAt >= 35, "live write ran before throttle window");
+    assert.equal(f.intents[1].status, "committed");
+    assert.equal(f.intents[1].runId, undefined, "first draft completed before dispatch returned");
   } finally {
     releasePost.resolve();
     releaseTurn.resolve();
@@ -545,6 +584,10 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     assert.equal(after?.target.threadId, before.target.threadId);
     assert.equal(typeof after?.platformReceipt?.messageId, "string");
   }
+  const firstDraft = f.intents.findLast(({ operationId }) => operationId === creates[0].operationId);
+  assert.equal(firstDraft?.runId, "run-1");
+  assert.equal(firstDraft?.status, "committed");
+  assert.equal(firstDraft?.platformReceipt?.messageId, f.intents[1].platformReceipt?.messageId);
   assert.equal(f.intents.at(-1)?.runId, "run-1");
 });
 
@@ -555,7 +598,7 @@ test("finish never reposts a streamed segment Slack may have accepted", async (t
     if (method !== "chat.postMessage") return;
     if (f.messages.size) return;
     f.messages.set("accepted-before-disconnect", String(args.text));
-    throw new Error("connection lost after Slack accepted the message");
+    throw slackPlatformError("internal_error");
   };
   f.controls.dispatch = async (input) => {
     input.onEvent?.({ type: "delta", text: "Draft" });
@@ -565,13 +608,17 @@ test("finish never reposts a streamed segment Slack may have accepted", async (t
   await f.start();
   try {
     f.emit();
-    await until(() => f.intents.some(intent => intent.status === "unknown"));
+    await until(() => f.warnings.length > 0);
   } finally {
     turn.resolve();
   }
   await f.medium.stop();
   assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
   assert.deepEqual([...f.messages.values()], ["Draft"]);
+  assert.equal(new Set(f.intents.map(({ operationId }) => operationId)).size, 1);
+  assert.equal(f.intents.at(-1)?.status, "unknown");
+  assert.equal(f.intents.at(-1)?.runId, "run-1");
+  assert.ok(f.warnings.includes("Slack skipped final render for an unconfirmed message"));
 });
 
 test("silent turns are nudged in the active session, and noReply clears a streamed draft", async (t) => {
@@ -654,15 +701,18 @@ test("native DM streaming serializes raw markdown and commits the finalized repl
   assert.deepEqual(f.warnings, []);
 });
 
-for (const stage of ["start", "stop"] as const) {
-  test(`native ${stage} rejection before text delivery falls back to one complete message`, async (t) => {
+for (const [stage, code] of [
+  ["start", "thread_not_found"], ["start", "account_inactive"], ["start", "message_limit_exceeded"],
+  ["start", "cannot_reply_to_message"], ["stop", "missing_scope"],
+] as const) {
+  test(`native ${stage} rejection (${code}) before text delivery falls back to one complete message`, async (t) => {
     // 0 keeps this short draft in the SDK buffer until stop(), which starts an empty stream.
     const f = fixture(t, { streamBufferSize: stage === "start" ? 20 : 0 });
     const streamFactory = t.mock.method(WebClient.prototype, "chatStream");
     const turn = gate();
     const draft = "**Draft streamed reply**";
     f.controls.slack = async (method, args) => {
-      if (method === `chat.${stage}Stream`) throw slackPlatformError("missing_scope");
+      if (method === `chat.${stage}Stream`) throw slackPlatformError(code);
       if (method === "chat.startStream") {
         assert.equal(args.chunks, undefined, "SDK default buffer must not flush the short draft");
         f.messages.set("empty-stream", "");
@@ -677,7 +727,7 @@ for (const stage of ["start", "stop"] as const) {
     await f.start();
     try {
       await f.emit();
-      await until(() => stage === "start" ? f.intents.some(({ status }) => status === "failed") : streamFactory.mock.callCount());
+      await until(() => stage === "start" ? f.calls.some(({ method }) => method === "chat.startStream") : streamFactory.mock.callCount());
       assert.equal(f.messages.size, 0);
     } finally {
       turn.resolve();
@@ -688,7 +738,8 @@ for (const stage of ["start", "stop"] as const) {
     assert.equal(writes.at(-1)?.args.text, "*Draft streamed reply* and final tail");
     assert.deepEqual([...f.messages.values()], ["*Draft streamed reply* and final tail"]);
     assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed", "in_flight", "committed"]);
-    assert.equal(f.intents[1].platformReceipt?.error, "missing_scope");
+    assert.equal(f.intents[1].platformReceipt?.error, code);
+    assert.equal(f.intents[1].runId, "run-1");
     assert.deepEqual(f.warnings, []);
   });
 }
@@ -718,13 +769,190 @@ test("a native stop with a lost acknowledgement never reposts an already visible
   assert.deepEqual(f.warnings, ["Slack streaming reply write failed"]);
 });
 
+test("terminal NO_REPLY removes the known native draft after an ambiguous append", async (t) => {
+  const f = fixture(t, { streamBufferSize: 1, allowSilentReply: true });
+  const turn = gate();
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream") {
+      f.messages.set("native-draft", "Draft");
+      return { ok: true, ts: "native-draft" };
+    }
+    if (method === "chat.appendStream") throw slackPlatformError("internal_error");
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Draft" });
+    await turn.promise;
+    return done(input, "NO_REPLY");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.messages.has("native-draft"));
+    f.dispatches[0].onEvent?.({ type: "delta", text: " continued" });
+    await until(() => f.warnings.length > 0);
+  } finally {
+    turn.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), [
+    "chat.startStream", "chat.appendStream", "chat.delete",
+  ]);
+  assert.equal(f.messages.size, 0);
+  assert.equal(f.intents.at(-1)?.runId, "run-1");
+});
+
+test("native rewrite failure keeps the create intent uncommitted and backfills its run ID", async (t) => {
+  const f = fixture(t, { streamBufferSize: 1 });
+  const turn = gate();
+  const edit = gate();
+  f.controls.slack = async (method, args) => {
+    if (method === "chat.startStream") return { ok: true, ts: "native-draft" };
+    if (method === "chat.stopStream") return { ok: true, ts: "native-draft" };
+    if (method === "chat.update") {
+      assert.equal(args.ts, "native-draft");
+      assert.equal(args.text, "*Final*");
+      await edit.promise;
+      throw slackPlatformError("internal_error");
+    }
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Draft" });
+    await turn.promise;
+    return done(input, "**Final**");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.calls.some(({ method }) => method === "chat.startStream"));
+    turn.resolve();
+    await until(() => f.calls.some(({ method }) => method === "chat.update"));
+    assert.deepEqual(f.intents.map(({ status, runId }) => [status, runId]), [["in_flight", undefined]]);
+  } finally {
+    turn.resolve();
+    edit.resolve();
+  }
+  await f.medium.stop();
+  assert.deepEqual(f.intents.map(({ status, runId }) => [status, runId]), [["in_flight", undefined], ["unknown", "run-1"]]);
+  assert.equal(f.intents[0].operationId, f.intents[1].operationId);
+  assert.equal(f.intents[1].platformReceipt?.messageId, "native-draft");
+  assert.equal(f.calls.some(({ method }) => method === "chat.postMessage"), false);
+});
+
+test("reply creates, edits and extra chunks keep their initial write token and formatting after reload", async (t) => {
+  const f = fixture(t, { nativeStreaming: false, userToken: "xoxp-original", userTokenReadOnly: false });
+  const stream = gate();
+  const finish = gate();
+  const suffix = "x".repeat(4000);
+  f.controls.dispatch = async (input) => {
+    await stream.promise;
+    input.onEvent?.({ type: "delta", text: "**draft**" });
+    await finish.promise;
+    return done(input, "**final** " + suffix);
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.running.size);
+    await f.reload({ userToken: "xoxp-new", userTokenReadOnly: false, formatMrkdwn: false });
+    stream.resolve();
+    await until(() => f.messages.size === 1);
+    assert.deepEqual([...f.messages.values()], ["*draft*"]);
+  } finally {
+    stream.resolve();
+    finish.resolve();
+  }
+  await f.medium.stop();
+  const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
+  assert.deepEqual(writes.map(({ method, token }) => [method, token]), [
+    ["chat.postMessage", "xoxp-original"], ["chat.update", "xoxp-original"], ["chat.postMessage", "xoxp-original"],
+  ]);
+  assert.equal([...f.messages.values()].join(""), "*final* " + suffix);
+});
+
 function researchChild(): ChildRunInfo {
   return {
     runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
-    runner: "fixture", model: null, status: "running", medium: "slack", channelId: "C123", threadId: "1.0",
+    runner: "fixture", model: null, status: "running", medium: "slack", accountId: "default", channelId: "C123", threadId: "1.0",
     cardMessageId: null, startedAt: 1, endedAt: null, resultText: null, error: null,
   };
 }
+
+test("native Slack receipts reset presence and unblock a child card, but SDK buffering does neither", async (t) => {
+  const f = fixture(t, { subagentCards: true, turnPresenceSec: 0.15, streamBufferSize: 10 });
+  const turn = gate();
+  const stream = gate();
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream") {
+      await stream.promise;
+      return { ok: true, ts: "visible-reply" };
+    }
+    if (method === "chat.appendStream" || method === "chat.stopStream") return { ok: true, ts: "visible-reply" };
+  };
+  let text = "Short";
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text });
+    await turn.promise;
+    return done(input, text);
+  };
+  await f.start();
+  try {
+    await f.emit(event("1.0"));
+    await until(() => f.running.size);
+    const { sessionId, onEvent } = f.dispatches[0];
+    const child = { ...researchChild(), parentSessionId: sessionId };
+    const card = Promise.all([...f.childListeners].map((listener) => listener({ type: "spawned", child })));
+    await delay(15);
+    assert.equal(f.calls.some(({ method }) => method.startsWith("chat.")), false);
+    const delta = () => {
+      text += " more text";
+      onEvent?.({ type: "delta", text: " more text" });
+    };
+    delta();
+    await until(() => f.calls.some(({ method }) => method === "chat.startStream"));
+    assert.equal(f.cardIds.size, 0);
+    stream.resolve();
+    await until(() => f.cardIds.has(child.runId));
+    await card;
+    for (let i = 0; i < 4; i++) {
+      await delay(45);
+      delta();
+    }
+    assert.deepEqual(f.steers, [], "confirmed native appends must reset the presence deadline");
+  } finally {
+    stream.resolve();
+    turn.resolve();
+  }
+});
+
+test("returning from dispatch does not release a child card before the final parent post is confirmed", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const turn = gate();
+  const post = gate();
+  f.controls.dispatch = async (input) => {
+    await turn.promise;
+    return done(input, "Parent");
+  };
+  f.controls.slack = async (method, args) => {
+    if (method === "chat.postMessage" && args.text === "Parent") await post.promise;
+  };
+  await f.start();
+  try {
+    await f.emit(event("1.0"));
+    await until(() => f.running.size);
+    const child = { ...researchChild(), parentSessionId: f.dispatches[0].sessionId };
+    const card = Promise.all([...f.childListeners].map((listener) => listener({ type: "spawned", child })));
+    turn.resolve();
+    await until(() => f.calls.some(({ method, args }) => method === "chat.postMessage" && args.text === "Parent"));
+    await delay(10);
+    assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => args.text), ["Parent"]);
+    post.resolve();
+    await card;
+    assert.deepEqual([...f.messages.values()], ["Parent", "Research — running"]);
+  } finally {
+    turn.resolve();
+    post.resolve();
+  }
+});
 
 test("subagent lifecycle serializes Block Kit updates onto a single persisted card", async (t) => {
   const f = fixture(t, { subagentCards: true });
@@ -790,6 +1018,24 @@ test("subagent lifecycle does not recreate a card Slack may have accepted", asyn
   assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "unknown"]);
 });
 
+test("subagent cards keep their creating Slack client across same-account token reloads", async (t) => {
+  const f = fixture(t, { subagentCards: true, userToken: "xoxp-original", userTokenReadOnly: false });
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  await publish({ type: "spawned", child });
+  const ts = f.cardIds.get(child.runId);
+  assert.ok(ts);
+  await f.reload({ userToken: "xoxp-progress" });
+  await publish({ type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, statusText: "Looking" });
+  await f.reload({ userToken: "xoxp-final", botToken: "xoxb-reconnect" });
+  await publish({ type: "ended", child: { ...child, cardMessageId: ts, status: "completed", endedAt: 2, resultText: "Found it" } });
+  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method, token, args }) => [method, token, args.ts]), [
+    ["chat.postMessage", "xoxp-original", undefined], ["chat.update", "xoxp-original", ts], ["chat.update", "xoxp-original", ts],
+  ]);
+  assert.equal(f.messages.get(ts), "Research — completed\nFound it");
+});
+
 test("Slack invalid_blocks falls back from task_card to section for the rest of the child card lifecycle", async (t) => {
   const f = fixture(t, { subagentCards: true });
   const child = researchChild();
@@ -811,8 +1057,31 @@ test("Slack invalid_blocks falls back from task_card to section for the rest of 
   assert.deepEqual([...f.messages], [[f.cardIds.get(child.runId), "Research — completed\nFound it"]]);
 });
 
+test("section cards do not repeat a rejected section post", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardStyle: "section" });
+  f.controls.slack = async (method) => {
+    if (method === "chat.postMessage") throw slackPlatformError("invalid_blocks");
+  };
+  await f.start();
+  await Promise.all([...f.childListeners].map((listener) => listener({ type: "spawned", child: researchChild() })));
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+  assert.equal(f.messages.size, 0);
+});
+
+test("child lifecycle from the old account cannot post after an account rotation", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const child = researchChild();
+  await f.start();
+  await f.reload({ accountId: "replacement", botToken: "xoxb-other" });
+  for (const event of [{ type: "spawned", child }, { type: "ended", child: { ...child, status: "completed" } }] as const) {
+    await Promise.all([...f.childListeners].map((listener) => listener(event)));
+  }
+  assert.equal(f.calls.filter(({ method }) => method.startsWith("chat.")).length, 0);
+  assert.equal(f.intents.length, 0);
+});
+
 test("single-post 429 retries wait for Slack and share one outbound intent", async (t) => {
-  const f = fixture(t, { rateLimitMaxWaitMs: 1000 });
+  const f = fixture(t, { rateLimitMaxWaitMs: 1500 });
   const rateLimit: WebAPIRateLimitedError = Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError as const, retryAfter: 1 });
   let rejected = false;
   f.controls.slack = async (method) => {
@@ -833,8 +1102,8 @@ test("single-post 429 retries wait for Slack and share one outbound intent", asy
   assert.equal(new Set(f.intents.map(({ operationId }) => operationId)).size, 1);
 });
 
-test("a 429 outside the wait budget fails without retrying early", async (t) => {
-  const f = fixture(t, { rateLimitMaxWaitMs: 50 });
+test("a 429 outside the wait budget fails without retrying early; attempts are also capped", async (t) => {
+  const f = fixture(t, { rateLimitMaxWaitMs: 50, rateLimitMaxAttempts: 2 });
   const rateLimit: WebAPIRateLimitedError = Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError as const, retryAfter: 1 });
   f.controls.slack = async (method) => { if (method === "chat.postMessage") throw rateLimit; };
   await f.start();
@@ -844,6 +1113,56 @@ test("a 429 outside the wait budget fails without retrying early", async (t) => 
   assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
   assert.equal(f.messages.size, 0);
   assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed"]);
+  rateLimit.retryAfter = 0;
+  await assert.rejects(f.tool("message", { action: "send", text: "Stop after two attempts" }), { code: ErrorCode.RateLimitedError });
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 3);
+  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed", "in_flight", "failed"]);
+});
+
+test("unlimited attempts with Retry-After: 0 stop at the elapsed deadline as a confirmed rejection", async (t) => {
+  const f = fixture(t, { rateLimitMaxWaitMs: 3000, rateLimitMaxAttempts: 0 });
+  const rateLimit = Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError, retryAfter: 0 });
+  await f.start();
+  await f.emit();
+  await until(() => f.dispatches.length === 1);
+  let now = Date.now();
+  let attempts = 0;
+  t.mock.method(Date, "now", () => now);
+  f.controls.slack = async (method) => {
+    if (method !== "chat.postMessage") return;
+    assert.ok(++attempts <= 3, "retried past the elapsed deadline");
+    now += 1000;
+    throw rateLimit;
+  };
+  await assert.rejects(f.tool("message", { action: "send", text: "Retry only inside the deadline" }), (error) => error === rateLimit);
+  assert.equal(attempts, 3);
+  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed"]);
+});
+
+test("adapter shutdown ends a ReplyWriter's unlimited zero-delay 429 retries", async (t) => {
+  const f = fixture(t, { rateLimitMaxWaitMs: 10_000, rateLimitMaxAttempts: 0 });
+  const rateLimit = Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError, retryAfter: 0 });
+  const release = gate();
+  let attempts = 0;
+  f.controls.dispatch = async (input) => done(input, "Reply");
+  f.controls.slack = async (method) => {
+    if (method !== "chat.postMessage") return;
+    assert.ok(++attempts <= 2, "retried after shutdown");
+    if (attempts === 2) await release.promise;
+    throw rateLimit;
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => attempts === 2);
+    const stopped = f.medium.stop();
+    await until(() => f.disconnects === 1);
+    release.resolve();
+    await stopped;
+    assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed"]);
+  } finally {
+    release.resolve();
+  }
 });
 
 test("registered Slack tools use the reloadable user token for reads and the bot token for writes", async (t) => {
@@ -1073,7 +1392,7 @@ test("medium delivery strips the channel prefix without opening a DM", async (t)
   assert.ok(!f.calls.some(({ method }) => method === "conversations.open"));
 });
 
-test("medium preview resolves and caches DM IDs and preserves channel threads without posting", async (t) => {
+test("preview, delivery and message send resolve the same Slack aliases and share DM opens", async (t) => {
   const f = fixture(t);
   assert.ok(f.medium.previewDelivery);
   assert.deepEqual(await f.medium.previewDelivery({ channelId: "user:U123" }), { channelId: "D123" });
@@ -1082,6 +1401,21 @@ test("medium preview resolves and caches DM IDs and preserves channel threads wi
     { channelId: "C123", threadId: "1.0" });
   assert.deepEqual(f.calls.map(({ method }) => method), ["conversations.open"]);
   assert.equal(f.calls[0].args.users, "U123");
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  for (const [alias, id] of [
+    ["channel:C123", "C123"], ["<#C123|room>", "C123"], ["C123", "C123"], ["G123", "G123"],
+    ["user:U123", "D123"], ["U123", "D123"], ["W123", "D123"], ["D123", "D123"],
+  ]) {
+    const threadId = "2.0";
+    assert.deepEqual(await f.medium.previewDelivery({ channelId: alias, threadId }), { channelId: id, threadId });
+    await f.medium.deliver({ channelId: alias, threadId }, "medium");
+    await f.tool("message", { action: "send", target: alias, threadId, text: "tool" });
+    assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").slice(-2).map(({ args }) =>
+      [args.channel, args.thread_ts, args.text]), [[id, threadId, "medium"], [id, threadId, "tool"]]);
+  }
+  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.open").map(({ args }) => args.users), ["U123", "W123"]);
 });
 
 test("medium delivery posts native Block Kit arrays and envelopes to the SDK thread target", async (t) => {

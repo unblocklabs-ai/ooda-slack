@@ -5,7 +5,7 @@ import type { SlackAdapter } from "./adapter.js";
 import type { SlackFile } from "./classify.js";
 import { expandHome } from "./config.js";
 import { downloadSlackFile } from "./files.js";
-import { boundedText, MAX_TEXT, plainSection, slackBlocks, type SlackBlocks } from "./outbound.js";
+import { boundedText, MAX_TEXT, parseSlackAddress, plainSection, slackBlocks, type SlackBlocks } from "./outbound.js";
 
 const string: JsonSchemaObject = { type: "string" };
 const addressing = { channel: string, target: string, threadId: string, ts: string };
@@ -53,11 +53,12 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
     const current = conversation?.medium === "slack"
       ? { channelId: conversation.nativeChannelId, threadId: conversation.threadId, accountId: conversation.accountId }
       : ctx.principal.medium === "slack" ? ctx.principal : {};
-    const channelId = (optionalString(params, "channel") ?? optionalString(params, "target"))
-      ?.replace(/^<#([^>|]+)(?:\|[^>]+)?>$/, "$1") ?? current.channelId ?? undefined;
+    const rawAddress = optionalString(params, "channel") ?? optionalString(params, "target");
+    const address = rawAddress ? parseSlackAddress(rawAddress) : undefined;
+    const channelId = address ? ("channelId" in address ? address.channelId : address.userId) : current.channelId ?? undefined;
     const explicitThread = optionalString(params, "threadId");
     return {
-      explicitThread, channelId,
+      explicitThread, channelId, rawAddress,
       target: () => ({
         channelId: required(channelId, "channel or target"),
         threadId: explicitThread ?? (channelId === current.channelId ? current.threadId : undefined),
@@ -93,7 +94,7 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
           const body = blocks();
           const text = textOrBlocks(get("text"), body);
           const target = adapter.replyTarget(route.target(), ctx, route.explicitThread);
-          const posts = await adapter.send(target, text, body, ctx);
+          const posts = await adapter.send({ ...target, channelId: route.rawAddress ?? target.channelId }, text, body, ctx);
           return jsonResult({ ...posts[0], messageIds: posts.map((post) => post.ts) });
         }
         case "read": {
@@ -120,8 +121,8 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
             file = { name: get("name"), url_private_download: url };
           }
           if (!file) throw new Error(fileId ? "Slack did not return the file" : "fileId or url is required");
-          const timeout = AbortSignal.timeout(30_000);
-          const signal = ctx.signal ? AbortSignal.any([ctx.signal, timeout]) : timeout;
+          const timeout = cfg.toolDownloadTimeoutMs ? AbortSignal.timeout(cfg.toolDownloadTimeoutMs) : undefined;
+          const signal = ctx.signal && timeout ? AbortSignal.any([ctx.signal, timeout]) : ctx.signal ?? timeout;
           const { localPath, name, mimeType } = await downloadSlackFile(cfg, file, signal);
           return jsonResult({ localPath, name, mimeType });
         }

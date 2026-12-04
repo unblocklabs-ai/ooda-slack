@@ -4,9 +4,7 @@ import { basename, join } from "node:path";
 import type { SlackFile } from "./classify.js";
 import type { SlackConfig } from "./config.js";
 
-const MAX_BYTES = 25 * 1024 * 1024;
-
-export async function downloadSlackFile(cfg: SlackConfig, file: SlackFile, signal: AbortSignal) {
+export async function downloadSlackFile(cfg: SlackConfig, file: SlackFile, signal?: AbortSignal) {
   const source = file.url_private_download || file.url_private;
   if (!source) throw new Error("Slack file has no download URL");
   const url = new URL(source);
@@ -18,7 +16,8 @@ export async function downloadSlackFile(cfg: SlackConfig, file: SlackFile, signa
     redirect: "error",
     signal,
   });
-  if (!response.ok || !response.body || Number(response.headers.get("content-length")) > MAX_BYTES) {
+  const maxBytes = cfg.downloadMaxBytes;
+  if (!response.ok || !response.body || (maxBytes && Number(response.headers.get("content-length")) > maxBytes)) {
     await response.body?.cancel();
     throw new Error(`Slack file unavailable or too large (HTTP ${response.status})`);
   }
@@ -32,7 +31,7 @@ export async function downloadSlackFile(cfg: SlackConfig, file: SlackFile, signa
       const { value, done } = await reader.read();
       if (done) break;
       total += value.byteLength;
-      if (total > MAX_BYTES) throw new Error("Slack file exceeds 25 MiB");
+      if (maxBytes && total > maxBytes) throw new Error(`Slack file exceeds downloadMaxBytes (${maxBytes} bytes)`);
       chunks.push(value);
     }
   } finally {
@@ -44,7 +43,7 @@ export async function downloadSlackFile(cfg: SlackConfig, file: SlackFile, signa
   const mimeType = file.mimetype || response.headers.get("content-type")?.split(";")[0] || "application/octet-stream";
   const localPath = join(cfg.downloadsDir, `${randomUUID()}-${name}`);
   const data = Buffer.concat(chunks, total);
-  signal.throwIfAborted();
+  signal?.throwIfAborted();
   await mkdir(cfg.downloadsDir, { recursive: true, mode: 0o700 });
   await writeFile(localPath, data, { flag: "wx", mode: 0o600 });
   return { localPath, name, mimeType, data };

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ErrorCode, WebClient, type ChatPostMessageArguments, type WebAPICallResult } from "@slack/web-api";
 import type { MediumDeliveryTarget, OodaHostContext } from "@unblocklabs/ooda-sdk";
+import type { SlackConfig } from "./config.js";
 
 export type SlackBlocks = Extract<ChatPostMessageArguments, { blocks: unknown }>["blocks"];
 export const MAX_TEXT = 3900;
@@ -23,51 +24,11 @@ export function splitSlackText(text: string): string[] {
 }
 
 export function boundedText(text: string, limit: number): string {
-  return text.length <= limit ? text : `${text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
+  return !limit || text.length <= limit ? text : `${text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
 }
 
 export function plainSection(text: string): SlackBlocks[number] {
   return { type: "section", text: { type: "plain_text", text: boundedText(text, 3000) } };
-}
-
-export function stripBasicMarkdown(text: string): string {
-  return text
-    .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/__(.+?)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)");
-}
-
-function toRichText(text: string) {
-  const paragraphs = boundedText(text.trim(), 2800).split(/\n{2,}/).filter(Boolean);
-  const elements: Array<Record<string, unknown>> = [];
-  paragraphs.forEach((paragraph, index) => {
-    if (index > 0) {
-      elements.push({ type: "rich_text_section", elements: [{ type: "text", text: "\n" }] });
-    }
-    elements.push({ type: "rich_text_section", elements: [{ type: "text", text: paragraph }] });
-  });
-  return { type: "rich_text", elements };
-}
-
-export function taskCardBlock(input: {
-  taskId: string;
-  blockId: string;
-  title: string;
-  status: "in_progress" | "complete" | "error";
-  details?: string;
-  output?: string;
-}): SlackBlocks[number] {
-  const block: Record<string, unknown> = {
-    type: "task_card",
-    block_id: boundedText(input.blockId, 255),
-    task_id: boundedText(input.taskId, 255),
-    title: boundedText(input.title, 180),
-    status: input.status,
-  };
-  if (input.details?.trim()) block.details = toRichText(input.details);
-  if (input.output?.trim()) block.output = toRichText(input.output);
-  return block as unknown as SlackBlocks[number];
 }
 
 export function slackBlocks(value: unknown): SlackBlocks {
@@ -79,6 +40,7 @@ export function slackBlocks(value: unknown): SlackBlocks {
 }
 
 export function slackError(error: unknown): string | undefined {
+  if (error instanceof SlackPostUncertainError) return slackError(error.cause);
   if (typeof error === "object" && error && "data" in error && typeof error.data === "object" && error.data
     && "error" in error.data && typeof error.data.error === "string" && /^[a-z0-9_]+$/.test(error.data.error)) {
     return error.data.error;
@@ -86,24 +48,64 @@ export function slackError(error: unknown): string | undefined {
   return undefined;
 }
 
+// Slack can report internal errors after writing. Only explicit rejections are safe to retry.
+const CREATE_REJECTIONS = new Set([
+  "missing_scope", "not_allowed_token_type", "channel_not_found", "invalid_arguments", "invalid_arg_name",
+  "invalid_auth", "not_authed", "token_revoked", "not_in_channel", "is_archived", "restricted_action",
+  "missing_recipient_team_id", "missing_recipient_user_id", "team_not_found", "user_not_found",
+  "method_not_supported_for_channel_type", "channel_type_not_supported", "enterprise_is_restricted",
+  "invalid_blocks", "invalid_blocks_format", "msg_too_long", "no_text",
+  "thread_not_found", "account_inactive", "message_limit_exceeded", "cannot_reply_to_message",
+]);
+
+function isRateLimited(error: unknown): error is { code: ErrorCode.RateLimitedError; retryAfter?: unknown } {
+  return typeof error === "object" && error !== null && "code" in error && error.code === ErrorCode.RateLimitedError;
+}
+
+export function isDefiniteCreateRejection(error: unknown): boolean {
+  return isRateLimited(error) || CREATE_REJECTIONS.has(slackError(error) ?? "");
+}
+
+export function parseSlackAddress(raw: string): { userId: string } | { channelId: string } {
+  const id = raw.trim();
+  const prefix = /^(user|channel):/i.exec(id)?.[1].toLowerCase();
+  const address = prefix ? id.slice(prefix.length + 1).trim() : id;
+  const mention = /^<#([CDG][A-Z0-9]+)(?:\|[^>]+)?>$/.exec(address);
+  if (prefix !== "channel" && /^[UW][A-Z0-9]+$/.test(address)) return { userId: address };
+  if (prefix === "user") throw new Error("Invalid Slack user ID");
+  if (!address) throw new Error("Slack channel ID is required");
+  return { channelId: mention?.[1] ?? address };
+}
+
+export type SlackOutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
+
 export interface DeliverySource {
   sessionId: string;
   runId?: string;
   operationId?: string;
+  rememberIntent?: (intent: SlackOutboundIntent) => void;
 }
 
 type SlackWriteAction = "post" | "update" | "delete" | "upload";
 
+export function recordSlackReceipt(host: OodaHostContext, intent: SlackOutboundIntent): void {
+  try {
+    host.recordOutboundIntent(intent);
+  } catch {
+    // Don't retry a potentially successful Slack write because recording its receipt failed.
+    host.logger.warn("Slack outbound receipt could not be recorded", { operationId: intent.operationId, status: intent.status });
+  }
+}
+
 export function beginSlackWrite(host: OodaHostContext, source: DeliverySource, target: MediumDeliveryTarget, action: SlackWriteAction, messageId?: string) {
   const intent = { sessionId: source.sessionId, operationId: source.operationId ?? randomUUID(), medium: "slack", target };
-  host.recordOutboundIntent({ ...intent, runId: source.runId, status: "in_flight", platformReceipt: { action, messageId } });
+  const started: SlackOutboundIntent = { ...intent, runId: source.runId, status: "in_flight", platformReceipt: { action, messageId } };
+  host.recordOutboundIntent(started);
+  source.rememberIntent?.(started);
   return (status: "committed" | "failed" | "unknown", ts = messageId, error?: string) => {
-    try {
-      host.recordOutboundIntent({ ...intent, runId: source.runId, status, platformReceipt: { action, messageId: ts, ...(error ? { error } : {}) } });
-    } catch {
-      // Don't retry a potentially successful Slack write because recording its receipt failed.
-      host.logger.warn("Slack outbound receipt could not be recorded", { operationId: intent.operationId, status });
-    }
+    const receipt = { ...intent, runId: source.runId, status, platformReceipt: { action, messageId: ts, ...(error ? { error } : {}) } };
+    source.rememberIntent?.(receipt);
+    recordSlackReceipt(host, receipt);
   };
 }
 
@@ -117,21 +119,39 @@ export function postClient(token: string): WebClient {
   return new WebClient(token, { retryConfig: { retries: 0 }, rejectRateLimitedCalls: true });
 }
 
-export async function postSlack(client: WebClient, args: ChatPostMessageArguments, maxWaitMs: number) {
-  let remainingMs = maxWaitMs;
+async function postWithRateLimit(client: WebClient, args: ChatPostMessageArguments,
+  maxWaitMs: number, maxAttempts: number, signal: AbortSignal) {
+  const deadline = Date.now() + maxWaitMs;
+  // Wall-clock adjustments must not extend the retry window.
+  const monotonicDeadline = performance.now() + maxWaitMs;
+  const remainingMs = () => Math.min(deadline - Date.now(), monotonicDeadline - performance.now());
   for (let attempt = 1; ; attempt++) {
     try {
       return await client.chat.postMessage(args);
     } catch (error) {
-      if (attempt === 3 || maxWaitMs === 0 || typeof error !== "object" || !error
-        || !("code" in error) || error.code !== ErrorCode.RateLimitedError
-        || !("retryAfter" in error) || typeof error.retryAfter !== "number") throw error;
-      const waitMs = error.retryAfter * 1000;
-      if (!Number.isFinite(waitMs) || waitMs < 0 || waitMs > remainingMs) throw error;
-      remainingMs -= waitMs;
-      if (waitMs > 0) await delay(waitMs);
+      if ((maxAttempts && attempt >= maxAttempts) || !maxWaitMs || signal.aborted
+        || !isRateLimited(error) || typeof error.retryAfter !== "number") throw error;
+      if (!Number.isFinite(error.retryAfter) || error.retryAfter < 0) throw error;
+      // Yield even for Retry-After: 0 so shutdown can be observed.
+      const waitMs = Math.max(1, Math.ceil(error.retryAfter * 1000));
+      if (waitMs >= remainingMs()) throw error;
+      try {
+        await delay(waitMs, undefined, { signal });
+      } catch {
+        throw error; // The last attempt was explicitly rejected, not ambiguous.
+      }
+      if (signal.aborted || remainingMs() <= 0) throw error;
     }
   }
+}
+
+export type SlackPosting = { postWeb: WebClient; cfg: SlackConfig; signal: AbortSignal };
+
+export function postSlack(host: OodaHostContext, { postWeb, cfg, signal }: SlackPosting, target: MediumDeliveryTarget,
+  text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = cfg.rateLimitMaxWaitMs) {
+  return writeSlack(host, source, target, "post", () => postWithRateLimit(postWeb, {
+    channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
+  }, maxWaitMs, cfg.rateLimitMaxAttempts, signal));
 }
 
 export async function writeSlack<T extends WebAPICallResult>(
@@ -146,16 +166,16 @@ export async function writeSlack<T extends WebAPICallResult>(
   let response: T;
   try {
     response = await call();
+    if (!response.ok) {
+      throw Object.assign(new Error(response.error ?? "Slack write failed"), {
+        code: ErrorCode.PlatformError, data: { error: response.error },
+      });
+    }
   } catch (error) {
-    const rejected = typeof error === "object" && error !== null && "code" in error
-      && (error.code === ErrorCode.PlatformError || error.code === ErrorCode.RateLimitedError);
+    const rejected = isDefiniteCreateRejection(error);
     record?.(rejected ? "failed" : "unknown", messageId, slackError(error));
     if (!rejected && action === "post") throw new SlackPostUncertainError(error);
     throw error;
-  }
-  if (!response.ok) {
-    record?.("failed", messageId, response.error);
-    throw new Error(response.error ?? "Slack write failed");
   }
   const ts = "ts" in response && typeof response.ts === "string" ? response.ts : messageId;
   if (action === "post" && !ts) {

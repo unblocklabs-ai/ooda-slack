@@ -1,38 +1,19 @@
-import { ErrorCode, type ChatStreamer } from "@slack/web-api";
+import { isSilentReply, SILENT_SENTINELS, startTimer } from "@unblocklabs/ooda-sdk";
 import type { TurnEvent } from "@unblocklabs/ooda-sdk";
-import type { SlackConfig } from "./config.js";
-import { markdownToSlack } from "./mrkdwn.js";
-import { boundedText, slackError, splitSlackText, type beginSlackWrite } from "./outbound.js";
+import { boundedText, isDefiniteCreateRejection, slackError, splitSlackText } from "./outbound.js";
 import { SlackMessageSlot } from "./slot.js";
+import type { ReplyWriter } from "./writer.js";
 
-interface StreamDelivery {
-  streamer: ChatStreamer;
-  record: ReturnType<typeof beginSlackWrite>;
-}
-
-interface ReplyDelivery {
-  nativeStream?(): StreamDelivery | undefined;
-  post(text: string, operationId: string): Promise<string>;
-  update(ts: string, text: string): Promise<void>;
-  delete(ts: string): Promise<void>;
-  warn(error: unknown): void;
-}
-
-type NativeStream = StreamDelivery & {
+type NativeStream = NonNullable<ReturnType<ReplyWriter["startStream"]>> & {
   offset: number;
-  delivered: boolean;
+  messageTs?: string;
+  failure?: { rejected: boolean; code?: string };
 };
 
-// Slack can report internal errors after writing; only known rejections are safe to fall back from.
-const STREAM_REJECTIONS = new Set([
-  "missing_scope", "not_allowed_token_type", "channel_not_found", "invalid_arguments", "invalid_arg_name",
-  "invalid_auth", "not_authed", "token_revoked", "not_in_channel", "is_archived", "restricted_action",
-  "missing_recipient_team_id", "missing_recipient_user_id", "team_not_found", "user_not_found",
-  "method_not_supported_for_channel_type", "channel_type_not_supported", "enterprise_is_restricted",
-]);
-
-function silentToken(text: string): string {
-  return text.trim().replace(/^`+|`+$/g, "");
+function looksLikeSilentPrefix(text: string, lane?: string): boolean {
+  const token = text.trim().replace(/^`|`$/g, "");
+  return SILENT_SENTINELS.NO_REPLY.startsWith(token)
+    || ((lane === "cron" || lane === "heartbeat") && SILENT_SENTINELS.HEARTBEAT_OK.startsWith(token));
 }
 
 export type ToolCounts = Map<string, { done: number; failed: number }>;
@@ -53,23 +34,20 @@ export class SlackReply {
   private readonly slots = new Map<number, SlackMessageSlot>();
   private readonly active = new Map<string, string>();
   private readonly completed: ToolCounts = new Map();
-  private stream?: NativeStream | "legacy" | "rejected" | "uncertain";
+  private stream?: NativeStream | "legacy";
   private buffer = "";
-  private timer?: NodeJS.Timeout;
+  private cancelTimer?: () => void;
   private inFlight?: Promise<void>;
   private dirty = false;
   private finished = false;
   private nextFlushAt = 0;
-  private readonly cfg: SlackConfig;
-  private readonly delivery: ReplyDelivery;
-  private readonly silentCandidate: boolean;
+  constructor(
+    private readonly writer: ReplyWriter,
+    private readonly recipient: Parameters<ReplyWriter["startStream"]>[0],
+    private readonly lane?: string,
+  ) {}
 
-  constructor(cfg: SlackConfig, delivery: ReplyDelivery, silentCandidate = false) {
-    this.cfg = cfg;
-    this.delivery = delivery;
-    this.silentCandidate = silentCandidate;
-  }
-
+  private get cfg() { return this.writer.config; }
   onEvent(event: TurnEvent): void {
     if (this.finished) return;
     if (event.type === "delta" && this.cfg.streamEdits) {
@@ -93,27 +71,27 @@ export class SlackReply {
   }
 
   private schedule(): void {
-    if (this.finished || !this.dirty || this.timer || this.inFlight || this.stream === "rejected" || this.stream === "uncertain") return;
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
+    if (this.finished || !this.dirty || this.cancelTimer || this.inFlight
+      || (typeof this.stream === "object" && this.stream.failure)) return;
+    this.cancelTimer = startTimer(Math.max(0, this.nextFlushAt - Date.now()), () => {
+      this.cancelTimer = undefined;
       this.dirty = false;
-      if (this.silentCandidate && "NO_REPLY".startsWith(silentToken(this.buffer)) && !this.active.size && !this.completed.size
+      if (looksLikeSilentPrefix(this.buffer, this.lane) && !this.active.size && !this.completed.size
         && [...this.slots.values()].every((slot) => slot.empty)) {
         return;
       }
-      this.inFlight = this.flush().catch((error: unknown) => this.delivery.warn(error)).finally(() => {
-        this.nextFlushAt = !this.delivery.nativeStream || this.stream === "legacy" ? Date.now() + this.cfg.streamThrottleMs : 0;
+      this.inFlight = this.flush().catch((error: unknown) => this.writer.warn(error)).finally(() => {
+        this.nextFlushAt = typeof this.stream === "object" ? 0 : Date.now() + this.cfg.streamThrottleMs;
         this.inFlight = undefined;
         this.schedule();
       });
-    }, Math.max(0, this.nextFlushAt - Date.now()));
-    this.timer.unref();
+    });
   }
 
   private async flush(): Promise<void> {
-    if (!this.stream && this.delivery.nativeStream && this.buffer.trim()) {
-      const delivery = this.delivery.nativeStream();
-      this.stream = delivery ? { ...delivery, offset: 0, delivered: false } : "legacy";
+    if (!this.stream && this.buffer.trim()) {
+      const delivery = this.writer.startStream(this.recipient);
+      this.stream = delivery ? { ...delivery, offset: 0 } : "legacy";
     }
     if (typeof this.stream === "object") {
       await this.appendNative(this.stream, this.buffer);
@@ -128,92 +106,101 @@ export class SlackReply {
     try {
       const result = await stream.streamer.append({ markdown_text: tail });
       stream.offset = text.length;
-      // A null result means the SDK still has the text in its local buffer.
-      stream.delivered ||= result !== null;
+      if (result !== null) {
+        const ts = stream.streamer.ts;
+        if (!result.ok || !ts) throw new Error("Slack stream append did not confirm a message timestamp");
+        stream.messageTs = ts;
+        this.writer.confirmVisible();
+      }
     } catch (error) {
-      await this.failNative(stream, error);
+      this.failNative(stream, error);
     }
   }
 
-  private async failNative(stream: NativeStream, error: unknown): Promise<void> {
+  private failNative(stream: NativeStream, error: unknown): void {
     const code = slackError(error);
-    const rejected = (code !== undefined && STREAM_REJECTIONS.has(code))
-      || (typeof error === "object" && error !== null && "code" in error && error.code === ErrorCode.RateLimitedError);
-    const ts = stream.streamer.ts;
-    if (rejected && !stream.delivered) {
-      this.stream = "rejected";
-      stream.record("failed", ts, code);
-      // SDK stop() can create an empty stream before Slack rejects the buffered text.
-      if (ts) await this.delivery.delete(ts).catch((error: unknown) => this.delivery.warn(error));
-    } else {
-      this.stream = "uncertain";
-      stream.record("unknown", ts, code);
-      this.delivery.warn(new Error(`Slack native reply may already be visible; not reposting (${code ?? (error instanceof Error ? error.message : String(error))})`));
+    const rejected = !stream.messageTs && isDefiniteCreateRejection(error);
+    // stop() can create an empty stream before trying to publish its buffered text.
+    stream.messageTs ??= stream.streamer.ts;
+    stream.failure = { rejected, code };
+    if (!rejected) {
+      this.writer.warn(new Error(`Slack native reply may already be visible; not reposting (${code ?? (error instanceof Error ? error.message : String(error))})`));
     }
   }
 
   async finish(text: string, noReply = false): Promise<void> {
     this.finished = true;
-    clearTimeout(this.timer);
+    this.cancelTimer?.();
     await this.inFlight;
     this.active.clear();
-    const isSilent = noReply || (this.silentCandidate && silentToken(text) === "NO_REPLY");
+    const isSilent = noReply || isSilentReply(text, this.lane);
     const final = isSilent ? "" : text.trim() ? text : this.progress();
-    if (typeof this.stream === "object") await this.finishNative(this.stream, final);
-    if (!this.stream || this.stream === "legacy" || this.stream === "rejected") await this.render(final);
+    if (typeof this.stream !== "object" || await this.finishNative(this.stream, final)) await this.render(final, true);
+    if (!final) this.writer.confirmVisible(); // Terminal silence also releases the parent barrier.
   }
 
-  private async finishNative(stream: NativeStream, text: string): Promise<void> {
-    if (!text) {
-      // A late noReply must not flush the SDK's pending draft.
-      const ts = stream.streamer.ts;
-      try {
-        if (ts) await this.delivery.delete(ts);
-        stream.record(!ts && stream.delivered ? "unknown" : "failed", ts);
-      } catch (error) {
-        stream.record("unknown", ts, slackError(error));
-        throw error;
-      }
-      return;
-    }
+  /** Returns true only when a replacement legacy create is safe. */
+  private async finishNative(stream: NativeStream, text: string): Promise<boolean> {
     const rewritten = !text.startsWith(this.buffer.slice(0, stream.offset));
-    if (rewritten && !stream.delivered) {
-      stream.record("failed");
-      this.stream = "rejected";
-      return;
+    if (text && !stream.failure && (!rewritten || stream.messageTs)) {
+      if (!rewritten) await this.appendNative(stream, text);
+      if (!stream.failure) {
+        try {
+          const result = await stream.streamer.stop();
+          const ts = result.ts ?? result.message?.ts ?? stream.streamer.ts;
+          if (!result.ok || !ts) throw new Error("Slack stopStream did not confirm a message timestamp");
+          stream.messageTs = ts;
+          this.writer.confirmVisible();
+        } catch (error) {
+          this.failNative(stream, error);
+        }
+      }
+      if (!stream.failure && stream.messageTs) {
+        const ts = stream.messageTs;
+        try {
+          // Native streams are append-only; a rewrite must succeed in place before we commit.
+          if (rewritten) await this.writer.update(ts, this.writer.format(text));
+        } catch (error) {
+          stream.record("unknown", ts, slackError(error));
+          throw error;
+        }
+        stream.record("committed", ts);
+        return false;
+      }
     }
-    if (!rewritten) {
-      await this.appendNative(stream, text);
-      if (this.stream !== stream) return;
+    const { messageTs, failure } = stream;
+    if (failure && !failure.rejected && (text || !messageTs)) {
+      stream.record("unknown", messageTs, failure.code);
+      return false;
     }
-    let ts: string;
+    // Do not stop/flush a silent draft, even if the last append was unconfirmed.
     try {
-      const response = await stream.streamer.stop();
-      const receiptTs = response.ts ?? response.message?.ts ?? stream.streamer.ts;
-      if (!receiptTs) throw new Error("Slack stopStream did not return a message timestamp");
-      ts = receiptTs;
+      if (messageTs) await this.writer.delete(messageTs);
+      stream.record("failed", messageTs, failure?.code);
     } catch (error) {
-      await this.failNative(stream, error);
-      return;
+      stream.record("unknown", messageTs, slackError(error));
+      throw error;
     }
-    stream.record("committed", ts);
-    // Native streams are append-only. A runner rewrite needs an in-place edit, never another post.
-    if (rewritten) await this.delivery.update(ts, this.cfg.formatMrkdwn ? markdownToSlack(text) : text);
+    return Boolean(text);
   }
 
-  private async render(text: string): Promise<void> {
-    const chunks = splitSlackText(this.cfg.formatMrkdwn ? markdownToSlack(text) : text);
+  private async render(text: string, final = false): Promise<void> {
+    const chunks = splitSlackText(this.writer.format(text));
     for (const [i, chunk] of chunks.entries()) {
       const slot = this.slots.get(i) ?? new SlackMessageSlot();
       this.slots.set(i, slot);
+      if (final && slot.uncertain) {
+        this.writer.warnSkippedFinal(i);
+        continue;
+      }
       await slot.render(chunk, {
-        post: (operationId) => this.delivery.post(chunk, operationId),
-        update: (ts) => this.delivery.update(ts, chunk),
+        post: (operationId) => this.writer.post(chunk, operationId),
+        update: (ts) => this.writer.update(ts, chunk),
       });
     }
     for (const [i, slot] of this.slots) {
       if (i < chunks.length) continue;
-      await slot.delete((ts) => this.delivery.delete(ts));
+      await slot.delete((ts) => this.writer.delete(ts));
       if (slot.empty) this.slots.delete(i);
     }
   }

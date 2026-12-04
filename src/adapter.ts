@@ -1,16 +1,18 @@
 import { SocketModeClient } from "@slack/socket-mode";
 import { WebClient, type WebAPICallResult } from "@slack/web-api";
+import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type {
-  ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, InboundAttachment, InboundImage,
+  DispatchAcceptedTurnInput, InboundAttachment, InboundImage,
   MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
 } from "@unblocklabs/ooda-sdk";
+import { ChildCardPresenter } from "./cards.js";
 import { routeSlackEvent, slackSessionKey, type SlackInboundEvent } from "./classify.js";
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { downloadSlackFile } from "./files.js";
-import { markdownToSlack } from "./mrkdwn.js";
-import { beginSlackWrite, boundedText, plainSection, postClient, postSlack, slackBlocks, slackError, splitSlackText, stripBasicMarkdown, taskCardBlock, writeSlack, type DeliverySource, type SlackBlocks } from "./outbound.js";
-import { countTool, SlackReply, toolCounts, type ToolCounts } from "./reply.js";
-import { SlackMessageSlot } from "./slot.js";
+import { formatSlackText } from "./mrkdwn.js";
+import { parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting } from "./outbound.js";
+import { SlackReply } from "./reply.js";
+import { ReplyWriter, type SlackWriteClients } from "./writer.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
@@ -22,30 +24,6 @@ function writeToken(cfg: SlackConfig): string {
 
 function enrichmentSignal(cfg: SlackConfig): AbortSignal {
   return cfg.enrichmentTimeoutMs ? AbortSignal.timeout(cfg.enrichmentTimeoutMs) : new AbortController().signal;
-}
-
-function deliveryAddress(raw: string): { userId: string } | { channelId: string } {
-  const id = raw.trim();
-  const prefix = /^(user|channel):/i.exec(id)?.[1].toLowerCase();
-  const address = prefix ? id.slice(prefix.length + 1).trim() : id;
-  if (prefix !== "channel" && /^[UW][A-Z0-9]+$/.test(address)) return { userId: address };
-  if (prefix === "user") throw new Error("Invalid Slack user ID");
-  if (!address) throw new Error("Slack channel ID is required");
-  return { channelId: address };
-}
-
-async function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | undefined> {
-  let abort = () => {};
-  const aborted = new Promise<undefined>((resolve) => {
-    abort = () => resolve(undefined);
-    if (signal.aborted) abort();
-    else signal.addEventListener("abort", abort, { once: true });
-  });
-  try {
-    return await Promise.race([aborted, promise]);
-  } finally {
-    signal.removeEventListener("abort", abort);
-  }
 }
 
 class SerialByKey {
@@ -63,18 +41,8 @@ class SerialByKey {
   }
 }
 
-interface ChildCard {
-  child: ChildRunInfo;
-  slot: SlackMessageSlot;
-  tools: ToolCounts;
-  revision: number;
-  fallbackSections?: boolean;
-  note?: string;
-  ended?: boolean;
-}
-
 type SocketEnvelope = { ack: () => Promise<void>; event: SlackInboundEvent };
-type Posting = { postWeb: WebClient; cfg: SlackConfig };
+type ResolvedDelivery = { destination: MediumDeliveryTarget; evictDm?: () => void };
 
 export class SlackAdapter implements OodaMedium {
   readonly id = "slack";
@@ -89,17 +57,14 @@ export class SlackAdapter implements OodaMedium {
   private readonly pending = new Set<Promise<void>>();
   private readonly senderNames = new Map<string, Promise<string>>();
   private dmChannels = new Map<string, Promise<string>>();
-  private dmShutdown = new AbortController();
+  private shutdown = new AbortController();
   private readonly enriching = new Map<string, { users: number; result?: ReturnType<SlackAdapter["enrich"]> }>();
   private readonly lifecycle = new SerialByKey();
   private readonly ingress = new SerialByKey();
   private readonly turns = new SerialByKey();
-  private readonly activeTurns = new Map<string, DispatchAcceptedTurnInput>();
-  private readonly activeTurnDone = new Map<string, Promise<void>>();
-  private readonly childWrites = new SerialByKey();
-  private readonly childCards = new Map<string, ChildCard>();
+  private readonly cards: ChildCardPresenter;
   private readonly firstReplies = new Map<string, { messageId: string; used: boolean }>();
-  private readonly presence = new Set<(target: MediumDeliveryTarget) => void>();
+  private readonly visibleReplies = new Map<string, (target: MediumDeliveryTarget) => void>();
 
   constructor(host: OodaHostContext) {
     this.host = host;
@@ -107,6 +72,7 @@ export class SlackAdapter implements OodaMedium {
     this.web = new WebClient(this.cfg.botToken);
     this.postWeb = postClient(writeToken(this.cfg));
     this.userWeb = this.cfg.userToken ? new WebClient(this.cfg.userToken) : undefined;
+    this.cards = new ChildCardPresenter(host, () => this.posting());
   }
 
   get config(): SlackConfig { return this.cfg; }
@@ -127,17 +93,14 @@ export class SlackAdapter implements OodaMedium {
     const auth = await this.web.auth.test();
     if (!auth.ok || !auth.user_id) throw new Error("Slack auth.test did not return the bot user ID");
     const socket = new SocketModeClient({ appToken: this.cfg.appToken });
-    if (this.dmShutdown.signal.aborted) this.dmShutdown = new AbortController();
+    if (this.shutdown.signal.aborted) this.shutdown = new AbortController();
     this.bot = { userId: auth.user_id, botId: auth.bot_id, teamId: auth.team_id };
     this.socket = socket;
     socket.on("message", this.onSocketEvent);
     socket.on("app_mention", this.onSocketEvent);
     this.unsubscribeChildren = this.host.children.onEvent((event) => {
-      switch (event.type) {
-        case "spawned": return this.spawnChild(event.child);
-        case "progress": return this.progressChild(event);
-        case "ended": return this.endChild(event.child);
-      }
+      const write = this.cards.onEvent(event);
+      if (write) return this.track(write, "Slack subagent card write failed");
     });
     try {
       this.recoverIngress(this.cfg);
@@ -151,14 +114,14 @@ export class SlackAdapter implements OodaMedium {
   private recoverIngress(cfg: SlackConfig): void {
     const pending = this.host.listPendingIngress?.("slack", { accountId: cfg.accountId }) ?? [];
     for (const { sessionId, eventId, sessionKey, prompt, principal, recoveryMeta } of pending.toSorted((a, b) => a.seq - b.seq)) {
-      void this.track(this.turns.run(sessionId, () => this.runReply(cfg, {
+      void this.track(this.turns.run(sessionId, () => this.runReply({
         sessionId, ingressEventId: eventId, sessionKey, prompt, principal,
-      }, recoveryMeta?.firstReplyOnly === true, recoveryMeta?.allowSilentReply === true)), "Slack pending ingress recovery failed");
+      }, recoveryMeta?.firstReplyOnly === true)), "Slack pending ingress recovery failed");
     }
   }
 
-  private async disconnect(dmAbortReason = "Slack adapter stopped while opening a DM"): Promise<void> {
-    this.dmShutdown.abort(new Error(dmAbortReason));
+  private async disconnect(abortReason = "Slack adapter stopped while opening a DM", keepCards = false): Promise<void> {
+    this.shutdown.abort(new Error(abortReason));
     this.dmChannels = new Map();
     const socket = this.socket;
     if (!socket) return;
@@ -172,8 +135,7 @@ export class SlackAdapter implements OodaMedium {
       await socket.disconnect();
     } finally {
       while (this.pending.size) await Promise.all(this.pending);
-      // A reconnect does not make an unconfirmed create safe to retry.
-      for (const [runId, card] of this.childCards) if (!card.slot.uncertain) this.childCards.delete(runId);
+      if (!keepCards) this.cards.reset();
     }
   }
 
@@ -185,7 +147,7 @@ export class SlackAdapter implements OodaMedium {
         || next.accountId !== previous.accountId;
       if (credentialsChanged && (!next.appToken || !next.botToken)) throw new Error("Slack appToken and botToken are required");
       const reconnect = credentialsChanged && Boolean(this.socket);
-      if (reconnect) await this.disconnect("Slack delivery credentials changed while opening a DM");
+      if (reconnect) await this.disconnect("Slack delivery credentials changed while opening a DM", next.accountId === previous.accountId);
       const previousWeb = this.web;
       const previousPostWeb = this.postWeb;
       const previousUserWeb = this.userWeb;
@@ -195,6 +157,7 @@ export class SlackAdapter implements OodaMedium {
       this.cfg = next;
       if (this.postWeb !== previousPostWeb || next.accountId !== previous.accountId) this.dmChannels = new Map();
       if (credentialsChanged || this.userWeb !== previousUserWeb) this.senderNames.clear();
+      this.trimSenderNames(next.nameCacheMax);
       if (!reconnect) return;
       try {
         await this.connect();
@@ -275,24 +238,11 @@ export class SlackAdapter implements OodaMedium {
       if (!receipt.accepted) return;
       const { sessionId } = receipt;
       const added = cfg.ackReaction ? this.react("add", event, cfg.ackReaction) : undefined;
-      const work = async () => {
-        if (cfg.queueMode === "steer" && !images?.length && principal.userId
-          && this.activeTurns.get(sessionId)?.principal.userId === principal.userId && this.host.isSessionRunning(sessionId)) {
-          // Steer is text-only; image-bearing events need a dispatch to preserve vision input.
-          const steered = await this.host.steerSession(sessionId, prompt).catch(() => {
-            this.host.logger.warn("Slack live steer failed; queueing a follow-up");
-            return false;
-          });
-          if (steered) return;
-        }
-        await this.turns.run(
-          sessionId,
-          () => this.runReply(cfg, {
-            sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, principal, images,
-          }, firstReplyOnly, allowSilentReply),
-        );
-      };
-      void this.track(work().finally(async () => {
+      // Only event-bound dispatch can claim and settle a committed ingress row.
+      const work = this.turns.run(sessionId, () => this.runReply({
+        sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, principal, images,
+      }, firstReplyOnly));
+      void this.track(work.finally(async () => {
         if (cfg.ackReaction && await added) await this.react("remove", event, cfg.ackReaction);
       }), "Slack turn handling failed");
     }).finally(() => {
@@ -325,7 +275,7 @@ export class SlackAdapter implements OodaMedium {
   private async threadHistory(cfg: SlackConfig, event: SlackInboundEvent, limit: number): Promise<string | undefined> {
     if (!event.thread_ts) return;
     const signal = enrichmentSignal(cfg);
-    const response = await untilAborted(this.readWebClient.conversations.replies({
+    const response = await raceAbort(this.readWebClient.conversations.replies({
       channel: event.channel, ts: event.thread_ts, limit: limit + 2,
     }), signal).catch(() => undefined);
     if (!response?.ok) return;
@@ -354,14 +304,18 @@ export class SlackAdapter implements OodaMedium {
         if (this.senderNames.get(userId) === name) this.senderNames.delete(userId);
         return userId;
       });
-      // Bound the cache for long-running medium instances.
-      if (this.senderNames.size >= 1000) {
-        const oldest = this.senderNames.keys().next().value;
-        if (oldest !== undefined) this.senderNames.delete(oldest);
-      }
       this.senderNames.set(userId, name);
+      this.trimSenderNames(this.cfg.nameCacheMax);
     }
-    return await untilAborted(name, signal) ?? userId;
+    return raceAbort(name, signal).catch(() => userId);
+  }
+
+  private trimSenderNames(max: number): void {
+    if (!max) return;
+    for (const userId of this.senderNames.keys()) {
+      if (this.senderNames.size <= max) break;
+      this.senderNames.delete(userId);
+    }
   }
 
   private async react(action: "add" | "remove", event: SlackInboundEvent, name: string): Promise<boolean> {
@@ -389,183 +343,140 @@ export class SlackAdapter implements OodaMedium {
     return target;
   }
 
-  private async runReply(
-    cfg: SlackConfig,
-    request: DispatchAcceptedTurnInput,
-    firstReplyOnly: boolean,
-    allowSilentReply = false,
-  ): Promise<void> {
+  private async runReply(request: DispatchAcceptedTurnInput, firstReplyOnly: boolean): Promise<void> {
     const { principal, sessionId } = request;
     if (!principal.channelId) throw new Error("Slack turn missing channel ID");
     const origin = { channelId: principal.channelId, threadId: principal.threadId, accountId: principal.accountId };
+    const clients = this.posting();
+    const { cfg } = clients;
+    const writer = new ReplyWriter(this.host, { ...clients, accountId: cfg.accountId, target: origin }, sessionId,
+      (target) => this.replyTarget(target, request), () => confirmWrite());
+    const reply = new SlackReply(writer, { teamId: this.bot?.teamId, userId: principal.userId }, request.lane);
+    const ordering = this.cards.beginParent(sessionId);
+    let acceptingEvents = true;
+    let started = false;
+    let cancelPresence: (() => void) | undefined;
+    const armPresence = () => {
+      cancelPresence?.();
+      if (!cfg.turnPresenceSec || !acceptingEvents) return;
+      cancelPresence = startTimer(cfg.turnPresenceSec * 1000, () => {
+        if (started && this.host.isSessionRunning(sessionId)) {
+          void this.host.steerSession(sessionId, PRESENCE_NUDGE).catch(() => this.host.logger.warn("Slack presence nudge failed"));
+        }
+      });
+    };
+    const confirmWrite = () => {
+      ordering.confirm();
+      armPresence();
+    };
+    this.visibleReplies.set(sessionId, (target) => {
+      if (target.accountId === cfg.accountId && target.channelId === origin.channelId
+        && (target.threadId ?? null) === (origin.threadId ?? null)) confirmWrite();
+    });
     if (firstReplyOnly && principal.messageId) this.firstReplies.set(sessionId, { messageId: principal.messageId, used: false });
-    let target: MediumDeliveryTarget | undefined;
-    const route = () => target ??= this.replyTarget(origin, request);
-    const source: DeliverySource = { sessionId };
-    const { postWeb } = this;
-    const teamId = this.bot?.teamId;
-    const reply = new SlackReply(cfg, {
-      nativeStream: cfg.nativeStreaming && cfg.streamEdits && !cfg.progressCards && origin.threadId ? () => {
-        const address = route();
-        if (!address.threadId) return;
-        this.assertAccount(address, cfg.accountId);
-        const streamer = postWeb.chatStream({
-          channel: address.channelId, thread_ts: address.threadId,
-          recipient_team_id: teamId, recipient_user_id: principal.userId,
-          buffer_size: cfg.streamBufferSize || undefined,
-        });
-        return { streamer, record: beginSlackWrite(this.host, source, { ...address, accountId: cfg.accountId }, "post") };
-      } : undefined,
-      post: async (body, operationId) => (await this.post(route(), body, undefined, { ...source, operationId })).ts!,
-      update: async (ts, body) => { await this.writeUpdate(route(), ts, body); },
-      delete: async (ts) => {
-        const address = route();
-        await this.write(undefined, address, "delete", () => this.webClient.chat.delete({ channel: address.channelId, ts }), ts);
-      },
-      warn: (error) => this.host.logger.warn("Slack streaming reply write failed", { error: error instanceof Error ? error.message : String(error) }),
-    }, allowSilentReply);
-    const stopPresence = this.turnPresence(cfg, request, origin);
+    const stopPresence = () => {
+      acceptingEvents = false;
+      cancelPresence?.();
+    };
+    armPresence();
     try {
       let result;
       try {
-        result = await this.dispatchReply(request, reply);
+        result = await this.host.dispatchTurn({ ...request, onEvent: (event) => {
+          if (!acceptingEvents) return;
+          started = true;
+          reply.onEvent(event);
+        } });
       } catch (error) {
         stopPresence();
-        await this.track(reply.finish("Could not complete this turn."), "Slack failure reply could not be delivered");
+        await reply.finish("Could not complete this turn.").catch((error: unknown) =>
+          this.host.logger.warn("Slack failure reply could not be delivered", { slackError: slackError(error) }));
         throw error;
       }
       stopPresence();
-      source.runId = result.runId;
+      writer.setRunId(result.runId);
       await reply.finish(result.text || (result.aborted ? "Turn cancelled." : ""), result.noReply);
     } finally {
       stopPresence();
+      ordering.close();
+      this.visibleReplies.delete(sessionId);
       this.firstReplies.delete(sessionId);
     }
-  }
-
-  private async dispatchReply(request: DispatchAcceptedTurnInput, reply: SlackReply) {
-    const { sessionId } = request;
-    let acceptingEvents = true;
-    let resolveDone!: () => void;
-    const donePromise = new Promise<void>((resolve) => { resolveDone = resolve; });
-    this.activeTurnDone.set(sessionId, donePromise);
-    try {
-      return await this.host.dispatchTurn({ ...request, onEvent: (event) => {
-        if (!acceptingEvents) return;
-        this.activeTurns.set(sessionId, request);
-        reply.onEvent(event);
-      } });
-    } finally {
-      acceptingEvents = false;
-      if (this.activeTurns.get(sessionId) === request) this.activeTurns.delete(sessionId);
-      if (this.activeTurnDone.get(sessionId) === donePromise) this.activeTurnDone.delete(sessionId);
-      resolveDone();
-    }
-  }
-
-  private turnPresence(cfg: SlackConfig, request: DispatchAcceptedTurnInput, origin: MediumDeliveryTarget): () => void {
-    if (!cfg.turnPresenceSec) return () => {};
-    const { sessionId } = request;
-    let timer: NodeJS.Timeout | undefined;
-    const arm = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (this.activeTurns.get(sessionId) === request && this.host.isSessionRunning(sessionId)) {
-          void this.host.steerSession(sessionId, PRESENCE_NUDGE).catch(() => this.host.logger.warn("Slack presence nudge failed"));
-        }
-      }, cfg.turnPresenceSec * 1000);
-      timer.unref();
-    };
-    const onSend = (target: MediumDeliveryTarget) => {
-      if (target.channelId === origin.channelId && (target.threadId ?? null) === (origin.threadId ?? null)) arm();
-    };
-    this.presence.add(onSend);
-    arm();
-    return () => {
-      clearTimeout(timer);
-      this.presence.delete(onSend);
-    };
   }
 
   private assertAccount(target: MediumDeliveryTarget, accountId = this.cfg.accountId): void {
     if (target.accountId && target.accountId !== accountId) throw new Error("Slack target belongs to a different account");
   }
 
-  private posting(): Posting {
-    return { postWeb: this.postWeb, cfg: this.cfg };
+  private posting(): SlackWriteClients {
+    return { web: this.webClient, postWeb: this.postWeb, cfg: this.cfg, signal: this.shutdown.signal };
   }
 
   async write<T extends WebAPICallResult>(
-    source: DeliverySource | undefined, target: MediumDeliveryTarget, action: "post" | "update" | "delete" | "upload",
+    source: DeliverySource, target: MediumDeliveryTarget, action: "update" | "delete" | "upload",
     call: () => Promise<T>, messageId?: string,
   ): Promise<T> {
     this.assertAccount(target);
-    return this.writeToTarget(source, { ...target, accountId: this.cfg.accountId }, action, call, messageId);
-  }
-
-  private async writeToTarget<T extends WebAPICallResult>(
-    source: DeliverySource | undefined, target: MediumDeliveryTarget, action: "post" | "update" | "delete" | "upload",
-    call: () => Promise<T>, messageId?: string,
-  ): Promise<T> {
-    const result = await writeSlack(this.host, source, target, action, call, messageId);
-    if (action !== "delete") for (const onSend of this.presence) onSend(target);
+    const address = { ...target, accountId: this.cfg.accountId };
+    const result = await writeSlack(this.host, source, address, action, call, messageId);
+    if (action !== "delete") this.visibleReplies.get(source.sessionId)?.(address);
     return result;
   }
 
-  private async post(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource,
-    { postWeb, cfg } = this.posting(), maxWaitMs = cfg.rateLimitMaxWaitMs) {
-    this.assertAccount(target, cfg.accountId);
-    return this.writeToTarget(source, { ...target, accountId: cfg.accountId }, "post", () => postSlack(postWeb, {
-      channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
-    }, maxWaitMs));
+  update(target: MediumDeliveryTarget, ts: string, text: string, blocks: SlackBlocks | undefined, source: DeliverySource) {
+    const formatted = formatSlackText(text, this.cfg.formatMrkdwn && !blocks);
+    return this.write(source, target, "update", () =>
+      this.webClient.chat.update({ channel: target.channelId, ts, text: formatted, blocks }), ts);
   }
 
-  private writeUpdate(target: MediumDeliveryTarget, ts: string, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
-    return this.write(source, target, "update", () => this.webClient.chat.update({ channel: target.channelId, ts, text, blocks }), ts);
+  async send(target: MediumDeliveryTarget, text: string, blocks: SlackBlocks | undefined, source: DeliverySource) {
+    const posting = this.posting();
+    return this.sendChunks(posting, await this.resolveDelivery(target, posting), text, blocks, source);
   }
 
-  update(target: MediumDeliveryTarget, ts: string, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
-    const formatted = this.cfg.formatMrkdwn && !blocks ? markdownToSlack(text) : text;
-    return this.writeUpdate(target, ts, formatted, blocks, source);
-  }
-
-  send(target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
-    return this.sendChunks(this.posting(), target, text, blocks, source);
-  }
-
-  private async sendChunks(posting: Posting, target: MediumDeliveryTarget, text: string, blocks?: SlackBlocks, source?: DeliverySource) {
-    const formatted = posting.cfg.formatMrkdwn && !blocks ? markdownToSlack(text) : text;
+  private async sendChunks(posting: SlackPosting, { destination, evictDm }: ResolvedDelivery, text: string,
+    blocks?: SlackBlocks, source?: DeliverySource) {
+    const target = { ...destination, accountId: posting.cfg.accountId };
+    const formatted = formatSlackText(text, posting.cfg.formatMrkdwn && !blocks);
     const chunks = splitSlackText(formatted || (blocks?.length ? "Slack message" : ""));
     const posts = [];
     const maxWaitMs = chunks.length === 1 ? posting.cfg.rateLimitMaxWaitMs : 0;
-    for (const [index, chunk] of chunks.entries()) posts.push(await this.post(target, chunk, index === 0 ? blocks : undefined, source, posting, maxWaitMs));
+    for (const [index, chunk] of chunks.entries()) {
+      try {
+        posts.push(await postSlack(this.host, posting, target, chunk, index === 0 ? blocks : undefined, source, maxWaitMs));
+      } catch (error) {
+        if (evictDm && STALE_DM_ERRORS.has(slackError(error) ?? "")) evictDm();
+        throw error;
+      }
+      if (source) this.visibleReplies.get(source.sessionId)?.(target);
+    }
     return posts;
   }
 
-  private async openDm(userId: string, { postWeb, cfg }: Posting, shutdown: AbortSignal): Promise<string> {
+  private async openDm(userId: string, { postWeb, cfg, signal: shutdown }: SlackPosting): Promise<string> {
     const signal = cfg.dmOpenTimeoutMs ? AbortSignal.any([shutdown, AbortSignal.timeout(cfg.dmOpenTimeoutMs)]) : shutdown;
     // conversations.open has no per-call signal. A dedicated client's interceptor cancels the HTTP request as well as the wait.
     const client = new WebClient(postWeb.token, {
       retryConfig: { retries: 0 }, rejectRateLimitedCalls: true, requestInterceptor: (request) => ({ ...request, signal }),
     });
-    const result = await untilAborted(client.conversations.open({ users: userId }), signal);
+    const result = await raceAbort(client.conversations.open({ users: userId }), signal, () => signal.reason);
     signal.throwIfAborted();
     const channelId = result?.channel?.id?.trim();
     if (!result?.ok || !channelId) throw new Error(`Slack returned no DM channel ID for ${userId}`);
     return channelId;
   }
 
-  private async resolveDelivery(target: MediumDeliveryTarget, posting: Posting) {
+  private async resolveDelivery(target: MediumDeliveryTarget, posting: SlackPosting): Promise<ResolvedDelivery> {
     this.assertAccount(target, posting.cfg.accountId);
-    const address = deliveryAddress(target.channelId);
+    const address = parseSlackAddress(target.channelId);
     if ("channelId" in address) return { destination: { ...target, channelId: address.channelId } };
     const { userId } = address;
     const cache = this.dmChannels;
-    const shutdown = this.dmShutdown.signal;
+    const shutdown = posting.signal;
     shutdown.throwIfAborted();
     let pending = cache.get(userId);
     if (!pending) {
-      pending = this.openDm(userId, posting, shutdown).catch((error: unknown) => {
+      pending = this.openDm(userId, posting).catch((error: unknown) => {
         cache.delete(userId);
         throw error;
       });
@@ -586,8 +497,8 @@ export class SlackAdapter implements OodaMedium {
 
   async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }> {
     const posting = this.posting();
-    const { destination, evictDm } = await this.resolveDelivery(target, posting);
-    const { channelId, threadId } = destination;
+    const resolved = await this.resolveDelivery(target, posting);
+    const { channelId, threadId } = resolved.destination;
     const chatType = channelId.startsWith("D") ? "direct" : "channel";
     const key = slackSessionKey(chatType, channelId, threadId);
     const session = this.host.transcripts.getSessionByKey(key);
@@ -595,98 +506,7 @@ export class SlackAdapter implements OodaMedium {
     let blocks: unknown;
     if (Array.isArray(native)) blocks = native;
     else if (native && typeof native === "object" && "blocks" in native) blocks = native.blocks;
-    try {
-      const [post] = await this.sendChunks(posting, destination, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
-      return { messageId: post?.ts };
-    } catch (error) {
-      if (evictDm && STALE_DM_ERRORS.has(slackError(error) ?? "")) evictDm();
-      throw error;
-    }
-  }
-
-  private spawnChild(child: ChildRunInfo): Promise<void> | void {
-    if (!this.cfg.subagentCards || child.medium !== "slack" || !child.channelId || this.childCards.has(child.runId)) return;
-    const card: ChildCard = { child, slot: new SlackMessageSlot(), tools: new Map(), revision: 0 };
-    this.childCards.set(child.runId, card);
-    return this.renderChild(card, true);
-  }
-
-  private progressChild(event: Extract<ChildLifecycleEvent, { type: "progress" }>): Promise<void> | void {
-    const card = this.childCards.get(event.runId);
-    if (!this.cfg.subagentCards || !card || card.ended || (!event.toolName && !event.statusText)) return;
-    if (event.toolName) countTool(card.tools, event.toolName, event.isError);
-    if (event.statusText) card.note = event.statusText;
-    return this.renderChild(card);
-  }
-
-  private endChild(child: ChildRunInfo): Promise<void> | void {
-    if (child.medium !== "slack" || !child.channelId) return;
-    const existing = this.childCards.get(child.runId);
-    if ((!this.cfg.subagentCards && !existing && !child.cardMessageId) || existing?.ended) return;
-    const card: ChildCard = existing ?? { child, slot: new SlackMessageSlot(), tools: new Map(), revision: 0 };
-    card.ended = true;
-    card.child = child;
-    this.childCards.set(child.runId, card);
-    return this.renderChild(card);
-  }
-
-  private renderChild(card: ChildCard, initialSpawn = false): Promise<void> {
-    const { child, tools, note, ended } = card;
-    const status: "in_progress" | "complete" | "error" = !ended && child.status === "running"
-      ? "in_progress"
-      : child.status === "completed" ? "complete" : "error";
-    const title = boundedText(child.label || "Background task", 180);
-    const counts = tools.size ? `Tools: ${boundedText(toolCounts(tools), 650)}` : "";
-    const details = [note, counts].filter(Boolean).join("\n\n");
-    const rawOutcome = ended ? (child.status === "completed" ? child.resultText : child.error || "Stopped") : undefined;
-    const output = rawOutcome ? boundedText(stripBasicMarkdown(rawOutcome).trim(), 320) : undefined;
-    const fallbackHeading = `${title} — ${child.status}`;
-    const fallbackBody = [counts, ended ? output : note].filter(Boolean).join("\n\n");
-    const fallbackBlocks: SlackBlocks = [plainSection(fallbackHeading), ...(fallbackBody ? [plainSection(fallbackBody)] : [])];
-    const text = [fallbackHeading, fallbackBody].filter(Boolean).join("\n");
-    return this.track(this.childWrites.run(child.runId, async () => {
-      try {
-        if (!child.channelId) return;
-        // Let a fast parent Mouth ack finish posting first so the task card lands cleanly below it.
-        if (initialSpawn && card.revision === 0 && !child.cardMessageId && this.cfg.subagentCardDelayMs > 0) {
-          const parentDone = this.activeTurnDone.get(child.parentSessionId);
-          if (parentDone) {
-            await Promise.race([parentDone, new Promise((resolve) => setTimeout(resolve, this.cfg.subagentCardDelayMs).unref())]);
-          }
-        }
-        const useSections = card.fallbackSections || this.cfg.subagentCardStyle === "section";
-        const buildBlocks = (): SlackBlocks => useSections
-          ? fallbackBlocks
-          : [taskCardBlock({
-              taskId: child.runId,
-              blockId: `${child.runId}:${++card.revision}`,
-              title,
-              status,
-              details: details || undefined,
-              output,
-            })];
-        const target = { channelId: child.channelId, threadId: child.threadId };
-        const source = { sessionId: child.parentSessionId, runId: child.runId };
-        const sendWithFallback = async <T>(fn: (blocks: SlackBlocks) => Promise<T>): Promise<T> => {
-          try {
-            return await fn(buildBlocks());
-          } catch (err) {
-            const code = slackError(err);
-            if (!card.fallbackSections && (code === "invalid_blocks" || code === "invalid_blocks_format")) {
-              card.fallbackSections = true;
-              return await fn(fallbackBlocks);
-            }
-            throw err;
-          }
-        };
-        const ts = await card.slot.render(text, {
-          post: async (operationId) => (await sendWithFallback((blocks) => this.post(target, text, blocks, { ...source, operationId }))).ts!,
-          update: async (ts) => { await sendWithFallback((blocks) => this.writeUpdate(target, ts, text, blocks)); },
-        }, child.cardMessageId);
-        if (ts) this.host.children.setCardMessageId(child.runId, ts);
-      } finally {
-        if (ended) this.childCards.delete(child.runId);
-      }
-    }), "Slack subagent card write failed");
+    const [post] = await this.sendChunks(posting, resolved, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
+    return { messageId: post?.ts };
   }
 }

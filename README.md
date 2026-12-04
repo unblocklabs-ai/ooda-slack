@@ -17,7 +17,7 @@ Reply mode precedence is exact channel → `channels["*"]` → `replyToModeByCha
 
 With `streamEdits` on and `progressCards` off, threaded replies use Slack native streaming by default. Set `nativeStreaming: false` to use message edits instead. `streamBufferSize` defaults to 20 characters; `0` uses the Slack SDK default. A rejected stream falls back to a regular message if Slack hasn't received any reply text.
 
-Ingress commits through the host before ACK. On startup, an SDK 1.1 host can provide queued ingress for Slack to dispatch in session order without ACKing again. Reply segments and automatic subagent cards record one create intent each; explicit tool writes record their own intents. Host calls to `deliver` can record an intent only when the target resolves to an existing session.
+Ingress commits through the host before ACK. Slack dispatches each accepted event by its receipt in session order, including follow-ups; the old `queueMode` setting no longer changes this. On startup, the host can provide queued ingress to resume without ACKing again. Reply segments and automatic subagent cards record one create intent each; explicit tool writes record their own intents. Host calls to `deliver` can record an intent only when the target resolves to an existing session.
 
 `enrichmentTimeoutMs` defaults to 10,000 (0 disables the deadline). Unavailable attachments include their Slack file ID when present so they can be retried with `message download-file`.
 
@@ -25,6 +25,8 @@ Ingress commits through the host before ACK. On startup, an SDK 1.1 host can pro
 
 Set `userToken` to use a separate token for conversation history, thread replies, member lookups, and reaction reads. Writes still use `botToken` unless you explicitly set `userTokenReadOnly: false`.
 
-`rateLimitMaxWaitMs` defaults to 10,000 (0 disables retries). A single `chat.postMessage` makes at most three attempts and retries only on a confirmed rate limit within the total wait budget. If Slack may have accepted a message, do not resend it.
+`rateLimitMaxWaitMs` defaults to 10,000 (0 disables retries). A single `chat.postMessage` retries only on a confirmed rate limit within that wait budget, up to `rateLimitMaxAttempts` attempts (default 3; 0 removes the attempt cap). If Slack may have accepted a message, do not resend it.
 
 `dmOpenTimeoutMs` defaults to 15,000. Set it to `0` to disable the deadline; stopping the adapter still cancels pending DM opens.
+
+Local caps are `nameCacheMax` (1,000 names), `downloadMaxBytes` (25 MiB), and `taskCardTitleMaxChars` / `taskCardOutputMaxChars` / `taskCardBodyMaxChars` (180 / 320 / 2,800). Set any of these to `0` to remove that local cap; Slack's Block Kit limits still apply. `toolDownloadTimeoutMs` defaults to 30,000; `0` disables the download deadline. Automatic child cards require the child's Slack account to match the connected account.
