@@ -19,11 +19,15 @@ With `streamEdits` on and `progressCards` off, threaded replies use Slack native
 
 Ingress commits through the host before ACK. Slack dispatches each accepted event by its receipt in session order, including follow-ups; the old `queueMode` setting no longer changes this. On startup, the host can provide queued ingress to resume without ACKing again. Reply segments and automatic subagent cards record one create intent each; explicit tool writes record their own intents. Host calls to `deliver` can record an intent only when the target resolves to an existing session.
 
+`accountId` defaults to `default`. Use a distinct label per workspace to separate ingress dedupe without changing Slack session keys.
+
 `enrichmentTimeoutMs` defaults to 10,000 (0 disables the deadline). Unavailable attachments include their Slack file ID when present so they can be retried with `message download-file`.
 
 `initialHistoryLimit` defaults to `0` (disabled). Set it globally or in `channels` to include up to that many prior messages from one Slack replies page when the agent first joins a thread. A failed or timed-out fetch does not block the turn.
 
 Set `userToken` to use a separate token for conversation history, thread replies, member lookups, and reaction reads. Writes still use `botToken` unless you explicitly set `userTokenReadOnly: false`.
+
+SDK 1.4 hosts can use the read-only `slack.directory` capability for `listUsers` and `getUser`. The read token needs `users:read`, plus `users:read.email` to return email addresses.
 
 `rateLimitMaxWaitMs` defaults to 10,000 (0 disables retries). A single `chat.postMessage` retries only on a confirmed rate limit within that wait budget, up to `rateLimitMaxAttempts` attempts (default 3; 0 removes the attempt cap). If Slack may have accepted a message, do not resend it.
 

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { createServer, type RequestListener } from "node:http";
+import { text as readStreamText } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
@@ -7,10 +10,10 @@ import { SocketModeClient } from "@slack/socket-mode";
 import { ErrorCode, WebClient, type WebAPICallResult, type WebAPIRateLimitedError } from "@slack/web-api";
 import { MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
 import type {
-  ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
+  CanonicalEvent, ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
   OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, ToolCallContext,
 } from "@unblocklabs/ooda-sdk";
-import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig } from "@unblocklabs/ooda-slack";
+import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig, type SlackDirectory } from "@unblocklabs/ooda-slack";
 
 const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open", requireMention: false, allowSilentReply: false };
 const stateDir = fileURLToPath(new URL("../dist/", import.meta.url));
@@ -38,16 +41,29 @@ function slackPlatformError(error: string) {
   return Object.assign(new Error(`An API error occurred: ${error}`), { code: ErrorCode.PlatformError, data: { ok: false, error } });
 }
 
-function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
+async function slackServer(t: TestContext, listener: RequestListener): Promise<URL> {
+  const server = createServer(listener).listen(0, "127.0.0.1");
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return new URL(`http://127.0.0.1:${address.port}/api/`);
+}
+
+function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCapabilities = false, slackApiUrl?: URL) {
   const log: string[] = [];
   const warnings: string[] = [];
   const committed = new Map<string, IngestMessageInput>();
   const receipts = new Map<string, string>();
-  const dispatches: DispatchAcceptedTurnInput[] = [];
+  const dispatches: Array<DispatchAcceptedTurnInput & { cleanUserText?: string }> = [];
+  const capabilities = new Map<string, unknown>();
   const running = new Set<string>();
   const steers: [string, string][] = [];
   const intents: Parameters<OodaHostContext["recordOutboundIntent"]>[0][] = [];
-  const calls: { method: string; args: Record<string, unknown>; at: number; token?: string }[] = [];
+  const calls: { method: string; args: Record<string, unknown>; at: number; token?: string; client?: WebClient }[] = [];
   const messages = new Map<string, string>();
   const cardIds = new Map<string, string>();
   const childListeners = new Set<(event: ChildLifecycleEvent) => void | Promise<void>>();
@@ -67,9 +83,11 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     return { ok: true };
   });
   t.mock.method(SocketModeClient.prototype, "disconnect", async () => { disconnects++; });
+  const apiCall = WebClient.prototype.apiCall;
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown> = {}) {
-    calls.push({ method, args, at: Date.now(), token: this.token });
+    calls.push({ method, args, at: Date.now(), token: this.token, client: this });
     log.push(method);
+    if (slackApiUrl) return apiCall.call(this, new URL(method, slackApiUrl).href, args);
     const override = await controls.slack(method, args);
     if (override) return override;
     switch (method) {
@@ -106,14 +124,41 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
 
   const noop = () => {};
   const missing = () => { throw new Error("Unexpected host call"); };
+  const eventsSince = ({ sessionId }: { sessionId?: string }): CanonicalEvent[] =>
+    [...committed].flatMap(([eventKey, item], seq) => {
+      const id = `session:${item.sessionKey}`;
+      if (sessionId && id !== sessionId) return [];
+      return [{
+        sessionId: id, eventId: receipts.get(eventKey)!, seq, parentEventId: null, runId: null,
+        kind: "user", role: "user", senderId: item.principal.userId ?? null, senderName: null,
+        trustTier: "external_untrusted", visibility: { display: item.displayText ?? item.prompt },
+        payload: { principal: item.principal }, occurredAt: 0, observedAt: 0, idempotencyKey: eventKey,
+      }];
+    });
   const host: OodaHostContext = {
     agentId: "agent", agentName: "Agent", workspace: stateDir, stateDir, timezone: "UTC", sdkApiVersion: 1,
-    sdkMinorVersion: 1,
+    sdkMinorVersion: withCapabilities ? 4 : 3,
+    ...{
+      agent: "agent", configPath: "", capability: missing, registerRpc: missing,
+      registerCapability: (name: string, value: unknown) => { capabilities.set(name, value); },
+    },
     defaults: { thinkingLevel: "off", autoApproveRunnerPrompts: false, claudeIdleTimeoutSec: 0 },
     pluginConfig: { ...config, ...settings },
     logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
     transcripts: {
-      agentId: "agent", listSessions: missing, getSession: missing, readActiveBranch: missing,
+      ...{ dbPath: "", readerModuleUrl: "", eventsSince, listOutboundIntents: missing },
+      agentId: "agent", listSessions: missing, getSession: missing,
+      readActiveBranch: (sessionId) => {
+        const session = host.transcripts.getSessionByKey(sessionId.slice("session:".length));
+        const events = eventsSince({ sessionId });
+        return session ? {
+          session, events, maxSeq: events.length, rewriteGeneration: "0",
+          conversation: {
+            conversationId: session.conversationId, medium: "slack", accountId: null, chatType: "channel",
+            nativeChannelId: null, nativePeerId: null, threadId: null, label: null, createdAt: 0, updatedAt: 0,
+          },
+        } : null;
+      },
       readVisibleDelta: missing, onCommitted: missing,
       getSessionByKey: (key: string) => [...committed.values()].some((item) => item.sessionKey === key)
         ? {
@@ -151,6 +196,11 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
     abortSession: missing, executeTool: missing, listTools: missing,
     recordOutboundIntent: (intent) => { intents.push(intent); log.push(`intent:${intent.status}`); },
   };
+  // A legacy host omits the method even when tests compile against SDK 1.4.
+  if (!withCapabilities) {
+    Reflect.deleteProperty(host, "registerCapability");
+    Reflect.deleteProperty(host.transcripts, "eventsSince");
+  }
   const registered: OodaMedium[] = [];
   const tools = new Map<string, OodaTool>();
   const setup = Promise.resolve(plugin.register({
@@ -159,11 +209,12 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   }));
   t.after(async () => { await setup; await registered[0]?.stop(); });
 
-  function emit(payload = event(), failAck = false) {
+  function emit(payload = event(), failAck = false, retryNum?: number) {
     assert.ok(socket);
     const acked = gate();
     socket.emit(payload.type, {
       event: payload,
+      retry_num: retryNum,
       async ack() {
         log.push("ack");
         acked.resolve();
@@ -184,6 +235,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   }
   return {
     host, log, warnings, controls, committed, receipts, dispatches, running, steers, intents, calls, messages, cardIds, childListeners,
+    get directory() { return capabilities.get("slack.directory") as SlackDirectory | undefined; },
     emit, tool, get medium() { return registered[0]; }, get connects() { return connects; }, get disconnects() { return disconnects; },
     async start() { await setup; assert.equal(registered[0].id, "slack"); await registered[0].start(); log.length = 0; },
     async reload(next: Record<string, unknown>) {
@@ -193,7 +245,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}) {
   };
 }
 
-test("Socket Mode commits before ACK and dispatches once across message/app_mention", async (t) => {
+test("SDK 1.3 host without capability registration commits before ACK and dedupes message/app_mention", async (t) => {
   const f = fixture(t);
   await f.start();
   f.emit(event(undefined, { text: "<@UBOT> hello" }));
@@ -201,12 +253,168 @@ test("Socket Mode commits before ACK and dispatches once across message/app_ment
   await until(() => f.log.filter((e) => e === "ack").length === 2);
   assert.deepEqual(f.log, ["commit", "ack", "dispatch", "duplicate", "ack"]);
   assert.equal(f.dispatches[0].prompt, "hello");
+  assert.equal(f.dispatches[0].cleanUserText, "hello");
   assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:1725550000.000001");
-  assert.equal(f.dispatches[0].ingressEventId, f.receipts.get("slack:C123:1725550000.000001"));
-  assert.deepEqual(f.committed.get("slack:C123:1725550000.000001")?.recoveryMeta, {
+  assert.equal(f.dispatches[0].principal.accountId, "default");
+  assert.equal(f.dispatches[0].ingressEventId, f.receipts.get("slack:default:C123:1725550000.000001"));
+  assert.deepEqual(f.committed.get("slack:default:C123:1725550000.000001")?.recoveryMeta, {
     firstReplyOnly: false, allowSilentReply: false, accountId: "default", channelId: "C123",
-    threadId: "1725550000.000001", messageId: "1725550000.000001",
+    threadId: "1725550000.000001", messageId: "1725550000.000001", cleanUserText: "hello",
   });
+});
+
+test("ingress dedupe separates accounts without changing the Slack session key", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  await f.emit(event("1.0"));
+  await f.reload({ accountId: " work " });
+  await f.emit(event("1.0"));
+  await f.medium.stop();
+
+  assert.deepEqual([...f.committed].map(([key, { principal }]) => [key, principal.accountId]), [
+    ["slack:default:C123:1.0", "default"], ["slack:work:C123:1.0", "work"],
+  ]);
+  assert.deepEqual(f.dispatches.map(({ principal, sessionKey }) => [principal.accountId, sessionKey]), [
+    ["default", "slack:channel:C123:thread:1.0"], ["work", "slack:channel:C123:thread:1.0"],
+  ]);
+});
+
+test("upgrade ACKs legacy retries only for the account that committed them", async (t) => {
+  const f = fixture(t);
+  const sessionKey = "slack:channel:C123:thread:1.0";
+  for (const [accountId, messageId] of [["default", "2.0"], ["work", "3.0"]]) {
+    f.host.commitIngress({
+      eventKey: `slack:C123:${messageId}`, sessionKey, prompt: "already executed",
+      principal: { medium: "slack", accountId, chatType: "channel", channelId: "C123", threadId: "1.0", messageId },
+    });
+  }
+  await f.start();
+  await f.emit(event("2.0", { thread_ts: "1.0" }), false, 1);
+  assert.equal(f.committed.size, 2);
+  assert.equal(f.dispatches.length, 0);
+  await f.reload({ accountId: "work" });
+  await f.emit(event("3.0", { thread_ts: "1.0" }), false, 1);
+  await f.emit(event("2.0", { thread_ts: "1.0" }), false, 1);
+  await f.medium.stop();
+  assert.equal(f.log.filter((entry) => entry === "ack").length, 3);
+  assert.deepEqual(f.dispatches.map(({ principal }) => [principal.accountId, principal.messageId]), [["work", "2.0"]]);
+  assert.deepEqual([...f.committed.keys()], ["slack:C123:2.0", "slack:C123:3.0", "slack:work:C123:2.0"]);
+});
+
+test("slack.directory lists pages of normalized users through the registered capability", async (t) => {
+  const f = fixture(t, {}, true);
+  const { directory } = f;
+  assert.ok(directory);
+  f.controls.slack = async (method, { cursor, limit }) => {
+    assert.equal(method, "users.list");
+    assert.equal(limit, cursor === undefined ? 200 : 1);
+    if (cursor === undefined) return {
+      ok: true, members: [{ id: "U123", team_id: "T1", name: "avery", real_name: "Avery Lee",
+        is_bot: true, deleted: false, tz: "America/New_York", profile: {
+          display_name: "Avery", email: "avery@example.test", title: "Engineer", phone: "private",
+        } }], response_metadata: { next_cursor: "page2==" },
+    };
+    assert.equal(cursor, "page2==");
+    return { ok: true, members: [{ id: "U456", deleted: true }], response_metadata: { next_cursor: "" } };
+  };
+  const page = await directory.listUsers();
+  assert.deepEqual(page, { users: [{ id: "U123", teamId: "T1", name: "avery", realName: "Avery Lee",
+    displayName: "Avery", email: "avery@example.test", isBot: true, deleted: false, tz: "America/New_York", title: "Engineer" }], nextCursor: "page2==" });
+  const last = await directory.listUsers({ cursor: page.nextCursor, limit: -1 });
+  assert.equal(last.nextCursor, undefined);
+  assert.deepEqual(last.users.map(({ id, isBot, deleted }) => ({ id, isBot, deleted })), [
+    { id: "U456", isBot: false, deleted: true },
+  ]);
+});
+
+test("slack.directory looks up one user, distinguishes missing users, and keeps credentials out of errors", async (t) => {
+  const f = fixture(t, {}, true);
+  const { directory } = f;
+  assert.ok(directory);
+  f.controls.slack = async (method, { user }) => {
+    assert.equal(method, "users.info");
+    if (user === "U123") return { ok: true, user: { id: user, profile: { real_name: "Avery Lee" } } };
+    if (user === "UMISSING") throw slackPlatformError("user_not_found");
+    if (user === "USCOPE") throw Object.assign(slackPlatformError("missing_scope"), { token: config.botToken });
+    assert.equal(user, "UERROR");
+    throw slackPlatformError(config.botToken);
+  };
+  const user = await directory.getUser("U123");
+  assert.equal(user?.id, "U123");
+  assert.equal(user.realName, "Avery Lee");
+  assert.equal(await directory.getUser("UMISSING"), null);
+  await assert.rejects(directory.getUser("USCOPE"), { message: "Slack users.info failed: missing_scope" });
+  await assert.rejects(directory.getUser("UERROR"), (error: Error) => {
+    assert.match(error.message, /users\.info failed/);
+    assert.doesNotMatch(error.stack ?? "", /xoxb-fixture/);
+    assert.doesNotMatch(JSON.stringify(error), /xoxb-fixture/);
+    assert.equal(error.cause, undefined);
+    return true;
+  });
+});
+
+test("directory rate limiting does not retry or pause the shared read client, and token rotation reaches HTTP", async (t) => {
+  let listed = 0;
+  const listRequests: Array<[string | undefined, string | null]> = [];
+  const url = await slackServer(t, async (req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/auth.test") return res.end('{"ok":true,"user_id":"UBOT"}');
+    if (req.url === "/api/conversations.history") return res.end('{"ok":true,"messages":[{"text":"history"}]}');
+    assert.equal(req.url, "/api/users.list");
+    const body = await readStreamText(req);
+    listRequests.push([req.headers.authorization, new URLSearchParams(body).get("limit")]);
+    if (++listed === 1) return res.writeHead(429, { "retry-after": "1" }).end('{"ok":false,"error":"ratelimited"}');
+    return res.end('{"ok":false,"error":"invalid_cursor"}');
+  });
+  const f = fixture(t, { userToken: "xoxp-reads" }, true, url);
+  const { directory } = f;
+  assert.ok(directory);
+  await f.start();
+  await f.emit();
+  const limited = assert.rejects(directory.listUsers(), { message: "Slack users.list failed: ratelimited" });
+  void limited.catch(() => {});
+  await until(() => listed > 0);
+  const history = await f.tool("message", { action: "read" });
+  assert.deepEqual(history.details?.messages, [{ text: "history" }]);
+  await limited;
+  assert.equal(listed, 1, "directory retried the rate-limited call");
+  assert.notEqual(f.calls.find(({ method }) => method === "users.list")?.client,
+    f.calls.find(({ method }) => method === "conversations.history")?.client);
+  await f.reload({ userToken: "xoxp-rotated" });
+  await assert.rejects(directory.listUsers({ cursor: "stale", limit: 1001 }), { message: "Slack users.list failed: invalid_cursor" });
+  assert.deepEqual(listRequests, [["Bearer xoxp-reads", "200"], ["Bearer xoxp-rotated", "1000"]]);
+});
+
+test("caller abort and adapter stop close the corresponding directory HTTP requests", async (t) => {
+  const open = new Set<string>();
+  const closed = new Set<string>();
+  const url = await slackServer(t, (req, res) => {
+    if (req.url === "/api/auth.test") {
+      res.setHeader("content-type", "application/json");
+      return res.end('{"ok":true,"user_id":"UBOT"}');
+    }
+    const path = req.url!;
+    open.add(path);
+    res.once("close", () => closed.add(path));
+  });
+  const f = fixture(t, {}, true, url);
+  const { directory } = f;
+  assert.ok(directory);
+  await f.start();
+  await assert.rejects(directory.listUsers({ signal: AbortSignal.abort() }), { name: "AbortError" });
+  assert.ok(!f.calls.some(({ method }) => method === "users.list"));
+  const controller = new AbortController();
+  const list = assert.rejects(directory.listUsers({ signal: controller.signal }), { name: "AbortError" });
+  const user = assert.rejects(directory.getUser("U123"), { name: "AbortError" });
+  void user.catch(() => {});
+  await until(() => open.size === 2);
+  controller.abort();
+  await until(() => closed.has("/api/users.list"));
+  await list;
+  assert.ok(!closed.has("/api/users.info"), "caller abort cancelled an unrelated request");
+  await f.medium.stop();
+  await until(() => closed.has("/api/users.info"));
+  await user;
 });
 
 test("startup recovers queued Slack ingress in sequence without re-ACKing or replying to a claim miss", async (t) => {
@@ -215,27 +423,32 @@ test("startup recovers queued Slack ingress in sequence without re-ACKing or rep
   const row = (seq: number, prompt: string): PendingIngressDispatch => ({
     seq, prompt, sessionKey, conversationId: "conversation", sessionId: `session:${sessionKey}`, eventId: `queued-${seq}`,
     principal: { medium: "slack", accountId: "work", chatType: "channel", userId: "U123", channelId: "C123", threadId: "1.0", messageId: `${seq}.0` },
-    recoveryMeta: { firstReplyOnly: seq === 2, allowSilentReply: seq === 3 }, occurredAt: seq * 1000,
+    recoveryMeta: { firstReplyOnly: seq === 2, allowSilentReply: seq === 3,
+      ...(seq === 2 && { cleanUserText: "reply" }), ...(seq === 3 && { cleanUserText: "" }) }, occurredAt: seq * 1000,
   });
+  const old = { ...row(1, "prior thread history\n\nclaim miss"), recoveryMeta: undefined };
+  const legacy = f.host.commitIngress({ ...old, eventKey: "slack:C123:1.0", displayText: "claim miss" });
+  assert.ok(legacy.eventId);
+  old.eventId = legacy.eventId;
   f.host.listPendingIngress = (medium, opts) => {
     assert.equal(medium, "slack");
     assert.deepEqual(opts, { accountId: "work" });
     assert.equal(f.calls.at(-1)?.method, "auth.test");
     assert.equal(f.connects, 0);
-    return [row(3, "silent"), row(1, "claim miss"), row(2, "reply")];
+    return [row(3, "[Attached file: notes.txt]"), old, row(2, "prior thread history\n\nreply")];
   };
   f.controls.dispatch = async (input) => {
-    if (input.prompt === "claim miss") return { ...done(input, "not mine"), noReply: true };
-    if (input.prompt === "silent") return done(input, "`NO_REPLY`");
+    if (input.ingressEventId === old.eventId) return { ...done(input, "not mine"), noReply: true };
+    if (input.prompt === "[Attached file: notes.txt]") return done(input, "`NO_REPLY`");
     await f.tool("message", { action: "send", text: "First" }, input);
     return done(input, "Second");
   };
   await f.medium.start();
   await f.medium.stop();
-  assert.deepEqual(f.dispatches.map(({ ingressEventId, prompt }) => [ingressEventId, prompt]), [
-    ["queued-1", "claim miss"], ["queued-2", "reply"], ["queued-3", "silent"],
+  assert.deepEqual(f.dispatches.map(({ ingressEventId, prompt, cleanUserText }) => [ingressEventId, prompt, cleanUserText]), [
+    [old.eventId, old.prompt, "claim miss"], ["queued-2", "prior thread history\n\nreply", "reply"], ["queued-3", "[Attached file: notes.txt]", ""],
   ]);
-  assert.equal(f.committed.size, 0);
+  assert.equal(f.committed.size, 1);
   assert.ok(!f.log.includes("ack"));
   assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.text, args.thread_ts]), [
     ["First", "1.0"], ["Second", undefined],
@@ -258,7 +471,7 @@ test("simultaneous message and app_mention share a single attachment download", 
   assert.equal(f.dispatches.length, 1);
   assert.equal(download.mock.callCount(), 1);
   assert.equal((await readdir(dir)).length, 1);
-  assert.equal(f.committed.get("slack:C123:1.0")?.attachments?.[0]?.name, "notes.txt");
+  assert.equal(f.committed.get("slack:default:C123:1.0")?.attachments?.[0]?.name, "notes.txt");
 });
 
 test("thread broadcasts are admitted to their original thread", async (t) => {
@@ -404,7 +617,7 @@ test("authenticated file shares reach commit and dispatch; external hosts never 
   await until(() => f.log.includes("reactions.remove"));
   f.emit(event("2.0"));
   await until(() => f.dispatches.length === 2);
-  const saved = f.committed.get("slack:C123:1.0");
+  const saved = f.committed.get("slack:default:C123:1.0");
   const attachment = saved?.attachments?.[0];
   assert.ok(attachment);
   assert.ok(attachment.localPath.startsWith(dir + "/"));
@@ -412,6 +625,8 @@ test("authenticated file shares reach commit and dispatch; external hosts never 
   assert.deepEqual(requests, ["https://files.slack.com/a/photo.png"]);
   assert.deepEqual(saved?.images, [{ data: "AQID", mimeType: "image/png" }]);
   assert.deepEqual(f.dispatches[0].images, saved?.images);
+  assert.equal(f.dispatches[0].cleanUserText, "");
+  assert.equal(saved?.recoveryMeta?.cleanUserText, "");
   assert.match(f.dispatches[0].prompt, /^From: Avery Lee \(U123\)\n\[Attached file:/);
   assert.match(f.dispatches[0].prompt, /\[Slack attachment unavailable: bogus \(fileId: FBOGUS\)\]/);
   assert.equal(f.calls.filter(({ method }) => method === "users.info").length, 1);
@@ -467,7 +682,7 @@ test("a committed follow-up is dispatched once by receipt and is not recovered o
   await f.medium.stop();
   assert.equal(f.dispatches.length, beforeReconnect, "reconnect replayed live ingress");
   assert.deepEqual(f.dispatches.map(({ prompt, ingressEventId }) => [prompt, ingressEventId]), [
-    ["hold", f.receipts.get("slack:C123:1.0")], ["follow-up", f.receipts.get("slack:C123:2.0")],
+    ["hold", f.receipts.get("slack:default:C123:1.0")], ["follow-up", f.receipts.get("slack:default:C123:2.0")],
   ]);
   assert.deepEqual(f.steers, []);
 });
@@ -1457,7 +1672,7 @@ test("an untagged follow-up waits for its tagged root to finish enrichment and c
   assert.equal(f.dispatches[1].sessionId, f.dispatches[0].sessionId);
 });
 
-test("late thread join prepends the five latest prior messages once without changing display text", async (t) => {
+test("late thread join keeps history and bot mentions out of clean user text", async (t) => {
   const f = fixture(t, { requireMention: true, initialHistoryLimit: 5, labelSenders: true });
   f.controls.slack = async (method) => {
     if (method !== "conversations.replies") return;
@@ -1466,8 +1681,8 @@ test("late thread join prepends the five latest prior messages once without chan
   await f.start();
   // Queue the next reply while the first join is still being admitted.
   await Promise.all([
-    f.emit(event("7.0", { type: "app_mention", thread_ts: "1.0", text: "<@UBOT> join us" })),
-    f.emit(event("8.0", { thread_ts: "1.0", text: "next turn" })),
+    f.emit(event("7.0", { type: "app_mention", thread_ts: "1.0", text: "  <@UBOT> join us  " })),
+    f.emit(event("8.0", { thread_ts: "1.0", text: "  next turn  " })),
   ]);
   await f.medium.stop();
 
@@ -1479,6 +1694,7 @@ test("late thread join prepends the five latest prior messages once without chan
     "From: Avery Lee (U123)\nnext turn",
   ]);
   assert.deepEqual([...f.committed.values()].map(({ displayText }) => displayText), ["join us", "next turn"]);
+  assert.deepEqual(f.dispatches.map(({ cleanUserText }) => cleanUserText), ["join us", "next turn"]);
 });
 
 test("a channel can opt into thread history and a timed-out fetch still commits the join", async (t) => {

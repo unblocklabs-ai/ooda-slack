@@ -2,12 +2,13 @@ import { SocketModeClient } from "@slack/socket-mode";
 import { WebClient, type WebAPICallResult } from "@slack/web-api";
 import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type {
-  DispatchAcceptedTurnInput, InboundAttachment, InboundImage,
+  CanonicalEvent, DispatchAcceptedTurnInput, InboundAttachment, InboundImage,
   MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
 } from "@unblocklabs/ooda-sdk";
 import { ChildCardPresenter } from "./cards.js";
 import { routeSlackEvent, slackSessionKey, type SlackInboundEvent } from "./classify.js";
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
+import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
 import { formatSlackText } from "./mrkdwn.js";
 import { parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting } from "./outbound.js";
@@ -41,7 +42,11 @@ class SerialByKey {
   }
 }
 
-type SocketEnvelope = { ack: () => Promise<void>; event: SlackInboundEvent };
+type SlackDispatch = DispatchAcceptedTurnInput & { cleanUserText: string };
+type SlackTranscripts = OodaHostContext["transcripts"] & {
+  eventsSince?(opts: { sessionId: string }): CanonicalEvent[];
+};
+type SocketEnvelope = { ack: () => Promise<void>; event: SlackInboundEvent; retry_num?: number };
 type ResolvedDelivery = { destination: MediumDeliveryTarget; evictDm?: () => void };
 
 export class SlackAdapter implements OodaMedium {
@@ -65,6 +70,9 @@ export class SlackAdapter implements OodaMedium {
   private readonly cards: ChildCardPresenter;
   private readonly firstReplies = new Map<string, { messageId: string; used: boolean }>();
   private readonly visibleReplies = new Map<string, (target: MediumDeliveryTarget) => void>();
+  readonly directory: SlackDirectory = createSlackDirectory(() => ({
+    token: this.cfg.userToken ?? this.cfg.botToken, shutdown: this.shutdown.signal,
+  }));
 
   constructor(host: OodaHostContext) {
     this.host = host;
@@ -114,9 +122,12 @@ export class SlackAdapter implements OodaMedium {
   private recoverIngress(cfg: SlackConfig): void {
     const pending = this.host.listPendingIngress?.("slack", { accountId: cfg.accountId }) ?? [];
     for (const { sessionId, eventId, sessionKey, prompt, principal, recoveryMeta } of pending.toSorted((a, b) => a.seq - b.seq)) {
+      const { cleanUserText, firstReplyOnly } = recoveryMeta ?? {};
       void this.track(this.turns.run(sessionId, () => this.runReply({
         sessionId, ingressEventId: eventId, sessionKey, prompt, principal,
-      }, recoveryMeta?.firstReplyOnly === true)), "Slack pending ingress recovery failed");
+        cleanUserText: typeof cleanUserText === "string" ? cleanUserText
+          : this.host.transcripts.readActiveBranch(sessionId)?.events.find((event) => event.eventId === eventId)?.visibility.display ?? "",
+      }, firstReplyOnly === true)), "Slack pending ingress recovery failed");
     }
   }
 
@@ -183,19 +194,38 @@ export class SlackAdapter implements OodaMedium {
     return handled;
   }
 
-  private readonly onSocketEvent = ({ ack, event }: SocketEnvelope): void => {
-    void this.track(this.receive(ack, event), "Slack ingress handling failed; uncommitted events were not acknowledged");
+  private readonly onSocketEvent = (envelope: SocketEnvelope): void => {
+    void this.track(this.receive(envelope), "Slack ingress handling failed; uncommitted events were not acknowledged");
   };
 
-  private async receive(ack: () => Promise<void>, event: SlackInboundEvent): Promise<void> {
+  private hasLegacyIngress(sessionKey: string, eventKey: string, accountId: string): boolean {
+    const transcripts: SlackTranscripts = this.host.transcripts;
+    const sessionId = transcripts.getSessionByKey(sessionKey)?.sessionId;
+    if (!sessionId) return false;
+    const events = transcripts.eventsSince?.({ sessionId }) ?? transcripts.readActiveBranch(sessionId)?.events;
+    return events?.some(({ kind, idempotencyKey, payload }) => {
+      if (kind !== "user" || idempotencyKey !== eventKey) return false;
+      // The Slack session key is intentionally account-agnostic. Check the event's owner, not the session's.
+      const { principal } = payload;
+      return typeof principal === "object" && principal !== null && "accountId" in principal && principal.accountId === accountId;
+    }) ?? false;
+  }
+
+  private async receive({ ack, event, retry_num }: SocketEnvelope): Promise<void> {
     const cfg = this.cfg;
     const inbound = this.bot && routeSlackEvent(event, cfg, this.bot.userId, this.bot.botId);
     if (!inbound) {
       await ack();
       return;
     }
-    const { sessionKey, principal, firstReplyOnly, allowSilentReply, requiresParticipatingThread } = inbound;
-    const eventKey = `slack:${event.channel}:${event.ts}`;
+    const { sessionKey, principal, firstReplyOnly, allowSilentReply, requiresParticipatingThread, prompt: cleanUserText } = inbound;
+    const eventKey = `slack:${encodeURIComponent(cfg.accountId)}:${event.channel}:${event.ts}`;
+    // commitIngress is insert-on-miss, not a probe. Only read the old key for retries
+    // (or envelopes with no retry metadata); always write the account-scoped key.
+    if (retry_num !== 0 && this.hasLegacyIngress(sessionKey, `slack:${event.channel}:${event.ts}`, cfg.accountId)) {
+      await ack();
+      return;
+    }
     const historyLimit = event.thread_ts
       ? cfg.channels[event.channel]?.initialHistoryLimit ?? cfg.channels["*"]?.initialHistoryLimit ?? cfg.initialHistoryLimit
       : 0;
@@ -217,15 +247,15 @@ export class SlackAdapter implements OodaMedium {
         !session && historyLimit > 0 ? this.threadHistory(cfg, event, historyLimit) : undefined,
       ]);
       principal.userName = userName;
-      const text = [inbound.prompt, ...notes].filter(Boolean).join("\n");
+      const text = [cleanUserText, ...notes].filter(Boolean).join("\n");
       const labeled = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
       const prompt = [history, labeled, allowSilentReply ? SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
       const occurredAt = Number(event.ts) * 1000;
       const receipt = this.host.commitIngress({
-        eventKey, sessionKey, prompt, displayText: inbound.prompt,
+        eventKey, sessionKey, prompt, displayText: cleanUserText,
         images, attachments, principal, occurredAt: Number.isFinite(occurredAt) ? Math.floor(occurredAt) : undefined,
         recoveryMeta: {
-          firstReplyOnly, allowSilentReply, accountId: cfg.accountId, threadId: principal.threadId,
+          cleanUserText, firstReplyOnly, allowSilentReply, accountId: cfg.accountId, threadId: principal.threadId,
           channelId: principal.channelId, messageId: principal.messageId,
         },
       });
@@ -240,7 +270,7 @@ export class SlackAdapter implements OodaMedium {
       const added = cfg.ackReaction ? this.react("add", event, cfg.ackReaction) : undefined;
       // Only event-bound dispatch can claim and settle a committed ingress row.
       const work = this.turns.run(sessionId, () => this.runReply({
-        sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, principal, images,
+        sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, cleanUserText, principal, images,
       }, firstReplyOnly));
       void this.track(work.finally(async () => {
         if (cfg.ackReaction && await added) await this.react("remove", event, cfg.ackReaction);
@@ -343,7 +373,7 @@ export class SlackAdapter implements OodaMedium {
     return target;
   }
 
-  private async runReply(request: DispatchAcceptedTurnInput, firstReplyOnly: boolean): Promise<void> {
+  private async runReply(request: SlackDispatch, firstReplyOnly: boolean): Promise<void> {
     const { principal, sessionId } = request;
     if (!principal.channelId) throw new Error("Slack turn missing channel ID");
     const origin = { channelId: principal.channelId, threadId: principal.threadId, accountId: principal.accountId };
