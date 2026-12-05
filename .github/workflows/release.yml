@@ -51,10 +51,10 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: npm run release:check
 
-      - name: Typecheck, build & test
+      - name: Build, typecheck & test
         run: |
-          npm run typecheck
           npm run build
+          npm run typecheck
           npm test
 
       - name: Publish to npm
