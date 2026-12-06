@@ -2560,6 +2560,48 @@ test("registered Slack tools use the reloadable user token for reads and the bot
   assert.equal(f.connects, 1, "rotating only the user token must not reconnect the bot socket");
 });
 
+test("Slack thread reads validate channel and target before calling Slack", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const dm = "D0AAYLCHD8C";
+  const read = (channel: string, target?: string) => f.tool("message", { action: "read", channel, target, threadId: "2.0" });
+
+  for (const [channel, target] of [["slack", dm], ["  SlAcK  ", dm], [dm, dm], [dm, `  slack:${dm}  `]]) {
+    await t.test(`${JSON.stringify(channel)} and ${JSON.stringify(target)} route to ${dm}`, async () => {
+      const before = f.calls.length;
+      await read(channel, target);
+      assert.deepEqual(f.calls.slice(before).map(({ method, args }) => [method, args.channel, args.ts]), [
+        ["conversations.replies", dm, "2.0"],
+      ]);
+    });
+  }
+  await t.test("a medium selector without a target is rejected locally", async () => {
+    const before = f.calls.length;
+    await assert.rejects(read("slack"), /target is required.*slack/i);
+    assert.equal(f.calls.length, before);
+  });
+  await t.test("reserved medium name as target is rejected locally after normalization", async () => {
+    const before = f.calls.length;
+    for (const [channel, target] of [["slack", "slack"], ["slack", "  SlAcK  "], [undefined, "slack:slack"]] as const) {
+      await assert.rejects(f.tool("message", { action: "read", channel, target, threadId: "2.0" }), /Slack channel ID is required/i);
+    }
+    assert.equal(f.calls.length, before);
+  });
+  await t.test("channel-independent actions ignore channel:'slack' without a target", async () => {
+    const before = f.calls.length;
+    await f.tool("message", { action: "member-info", channel: "slack", userId: "U123" });
+    await f.tool("message", { action: "conversation-open", channel: "slack", userId: "U123" });
+    assert.deepEqual(f.calls.slice(before).map(({ method }) => method), ["users.info", "conversations.open"]);
+  });
+  await t.test("different destinations are rejected locally", async () => {
+    const before = f.calls.length;
+    await assert.rejects(read("C111", "D222"), /channel and target conflict/i);
+    assert.equal(f.calls.length, before);
+  });
+});
+
 test("credential reload disconnects the old socket and delivers with the new account", async (t) => {
   const f = fixture(t, { formatMrkdwn: false });
   await f.start();
@@ -2572,7 +2614,7 @@ test("credential reload disconnects the old socket and delivers with the new acc
   assert.equal(f.messages.get(posted.messageId), "**unconverted**");
 });
 
-test("multi-chunk delivery keeps its original write token and outbound account across reload", async (t) => {
+test("multi-chunk delivery keeps its run and account across reload, with an intent per post", async (t) => {
   const f = fixture(t, { formatMrkdwn: false });
   const firstPost = gate();
   f.controls.slack = async (method) => {
@@ -2582,7 +2624,8 @@ test("multi-chunk delivery keeps its original write token and outbound account a
   await f.emit(event("1.0"));
   await until(() => f.dispatches.length === 1);
   const body = "x".repeat(4000);
-  const delivery = f.medium.deliver({ channelId: "C123", threadId: "1.0" }, body);
+  const opts = { native: undefined, runId: "wake-run" };
+  const delivery = f.medium.deliver({ channelId: "C123", threadId: "1.0" }, body, opts);
   try {
     await until(() => f.calls.some(({ method }) => method === "chat.postMessage"));
     await f.reload({ botToken: "xoxb-other", accountId: "replacement" });
@@ -2592,7 +2635,15 @@ test("multi-chunk delivery keeps its original write token and outbound account a
   await delivery;
 
   assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ token }) => token), [config.botToken, config.botToken]);
-  assert.deepEqual(f.intents.filter(({ status }) => status === "committed").map(({ target }) => target.accountId), ["default", "default"]);
+  assert.deepEqual(f.intents.map(({ status, runId, target }) => [status, runId, target.accountId]), [
+    ["in_flight", opts.runId, "default"], ["committed", opts.runId, "default"],
+    ["in_flight", opts.runId, "default"], ["committed", opts.runId, "default"],
+  ]);
+  const [firstStart, firstReceipt, secondStart, secondReceipt] = f.intents;
+  assert.equal(firstStart.operationId, firstReceipt.operationId);
+  assert.equal(secondStart.operationId, secondReceipt.operationId);
+  assert.notEqual(firstStart.operationId, secondStart.operationId);
+  assert.deepEqual([firstReceipt.platformReceipt?.messageId, secondReceipt.platformReceipt?.messageId], [...f.messages.keys()]);
   assert.equal([...f.messages.values()].join(""), body);
 });
 
@@ -2737,7 +2788,7 @@ test("preview, delivery and message send resolve the same Slack aliases and shar
   await f.emit(event("1.0"));
   await until(() => f.dispatches.length === 1);
   for (const [alias, id] of [
-    ["channel:C123", "C123"], ["<#C123|room>", "C123"], ["C123", "C123"], ["G123", "G123"],
+    ["channel:C123", "C123"], ["<#C123|room>", "C123"], ["C123", "C123"], ["G123", "G123"], ["slack:D123", "D123"],
     ["user:U123", "D123"], ["U123", "D123"], ["W123", "D123"], ["D123", "D123"],
   ]) {
     const threadId = "2.0";

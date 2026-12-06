@@ -77,13 +77,13 @@ export function isPermanentUpdateRejection(code: string | undefined): boolean {
 }
 
 export function parseSlackAddress(raw: string): { userId: string } | { channelId: string } {
-  const id = raw.trim();
+  const id = raw.trim().replace(/^slack:\s*/i, "");
   const prefix = /^(user|channel):/i.exec(id)?.[1].toLowerCase();
   const address = prefix ? id.slice(prefix.length + 1).trim() : id;
   const mention = /^<#([CDG][A-Z0-9]+)(?:\|[^>]+)?>$/.exec(address);
   if (prefix !== "channel" && /^[UW][A-Z0-9]+$/.test(address)) return { userId: address };
   if (prefix === "user") throw new Error("Invalid Slack user ID");
-  if (!address) throw new Error("Slack channel ID is required");
+  if (!address || address.toLowerCase() === "slack") throw new Error("Slack channel ID is required");
   return { channelId: mention?.[1] ?? address };
 }
 

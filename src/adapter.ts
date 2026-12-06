@@ -587,18 +587,19 @@ export class SlackAdapter implements OodaMedium {
     return (await this.resolveDelivery(target, this.posting())).destination;
   }
 
-  async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }> {
+  async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown; runId?: string }): Promise<{ messageId?: string }> {
     const posting = this.posting();
     const resolved = await this.resolveDelivery(target, posting);
     const { channelId, threadId } = resolved.destination;
     const chatType = channelId.startsWith("D") ? "direct" : "channel";
     const key = slackSessionKey(chatType, channelId, threadId);
     const session = this.host.transcripts.getSessionByKey(key);
+    const source = session ? { sessionId: session.sessionId, runId: opts?.runId } : undefined;
     const native = opts?.native;
     let blocks: unknown;
     if (Array.isArray(native)) blocks = native;
     else if (native && typeof native === "object" && "blocks" in native) blocks = native.blocks;
-    const [post] = await this.sendChunks(posting, resolved, text, blocks === undefined ? undefined : slackBlocks(blocks), session ?? undefined);
+    const [post] = await this.sendChunks(posting, resolved, text, blocks === undefined ? undefined : slackBlocks(blocks), source);
     return { messageId: post?.ts };
   }
 }
