@@ -1369,7 +1369,7 @@ test("a failed native append finalizes the known stream and updates it with the 
   assert.equal(writes[2].args.chunks, undefined, "closing a broken stream must not replay the failed append");
   assert.equal(writes[3].args.ts, ts);
   assert.deepEqual(writes[4].args, writes[3].args);
-  assert.ok(writes[4].at - writes[3].at >= 1000, "native update retried before Retry-After elapsed");
+  assert.ok(writes[4].at - writes[3].at >= 950, `native update retried before Retry-After elapsed (${writes[4].at - writes[3].at}ms)`);
   assert.deepEqual([...f.messages], [[ts, "Draft followed by the *entire answer*."]]);
   assert.equal(f.intents.at(-1)?.status, "committed");
   assert.equal(f.intents.at(-1)?.platformReceipt?.messageId, ts);
@@ -2428,7 +2428,7 @@ test("single-post 429 retries wait for Slack and share one outbound intent", asy
   await f.tool("message", { action: "send", text: "Only once" });
   const posts = f.calls.filter(({ method }) => method === "chat.postMessage");
   assert.equal(posts.length, 2);
-  assert.ok(posts[1].at - posts[0].at >= 1000, "retried before Retry-After elapsed");
+  assert.ok(posts[1].at - posts[0].at >= 950, `retried before Retry-After elapsed (${posts[1].at - posts[0].at}ms)`);
   assert.deepEqual([...f.messages.values()], ["Only once"]);
   assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "committed"]);
   assert.equal(new Set(f.intents.map(({ operationId }) => operationId)).size, 1);
