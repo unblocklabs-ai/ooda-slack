@@ -17,7 +17,9 @@ Reply mode precedence is exact channel → `channels["*"]` → `replyToModeByCha
 
 With `streamEdits` on and `progressCards` off, threaded replies use Slack native streaming by default. Set `nativeStreaming: false` to use message edits instead. `streamBufferSize` defaults to 20 characters; `0` uses the Slack SDK default. A rejected stream falls back to a regular message if Slack hasn't received any reply text.
 
-Ingress commits through the host before ACK. Slack dispatches each accepted event by its receipt in session order, including follow-ups; the old `queueMode` setting no longer changes this. On startup, the host can provide queued ingress to resume without ACKing again. Reply segments and automatic subagent cards record one create intent each; explicit tool writes record their own intents. Host calls to `deliver` can record an intent only when the target resolves to an existing session.
+With `subagentCards` enabled, `subagentCardUpdateIntervalMs` defaults to 20,000. Tool activity is coalesced between edits; `0` lets it flush as soon as the previous edit finishes. Milestones and terminal states bypass the interval. Cards show the latest milestone, a safe activity label, and elapsed time.
+
+Ingress commits through the host before ACK. Slack dispatches each accepted event by its receipt in session order, including follow-ups; the old `queueMode` setting no longer changes this. On startup, the host can provide queued ingress to resume without ACKing again. Automatic subagent card edits record `update` receipts separately from the create intent. Reply segments and explicit tool writes also record intents. Host calls to `deliver` can record an intent only when the target resolves to an existing session.
 
 `accountId` defaults to `default`. Use a distinct label per workspace to separate ingress dedupe without changing Slack session keys.
 

@@ -51,6 +51,7 @@ export interface SlackConfig {
   subagentCards: boolean;
   subagentCardStyle: "task_card" | "section";
   subagentCardDelayMs: number;
+  subagentCardUpdateIntervalMs: number;
   taskCardTitleMaxChars: number;
   taskCardOutputMaxChars: number;
   taskCardBodyMaxChars: number;
@@ -153,6 +154,7 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     subagentCards: boolean(raw.subagentCards) ?? false,
     subagentCardStyle: choice(raw.subagentCardStyle, ["task_card", "section"]) ?? "task_card",
     subagentCardDelayMs: timer("subagentCardDelayMs", 2500),
+    subagentCardUpdateIntervalMs: timer("subagentCardUpdateIntervalMs", 20_000),
     taskCardTitleMaxChars: number("taskCardTitleMaxChars", 180),
     taskCardOutputMaxChars: number("taskCardOutputMaxChars", 320),
     taskCardBodyMaxChars: number("taskCardBodyMaxChars", 2800),

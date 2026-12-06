@@ -57,13 +57,18 @@ const CREATE_REJECTIONS = new Set([
   "invalid_blocks", "invalid_blocks_format", "msg_too_long", "no_text",
   "thread_not_found", "account_inactive", "message_limit_exceeded", "cannot_reply_to_message",
 ]);
+const UPDATE_REJECTIONS = new Set(["cant_update_message", "message_not_found", "edit_window_closed"]);
 
-function isRateLimited(error: unknown): error is { code: ErrorCode.RateLimitedError; retryAfter?: unknown } {
+export function isRateLimited(error: unknown): error is { code: ErrorCode.RateLimitedError; retryAfter?: unknown } {
   return typeof error === "object" && error !== null && "code" in error && error.code === ErrorCode.RateLimitedError;
 }
 
 export function isDefiniteCreateRejection(error: unknown): boolean {
   return isRateLimited(error) || CREATE_REJECTIONS.has(slackError(error) ?? "");
+}
+
+export function isPermanentUpdateRejection(code: string | undefined): boolean {
+  return code !== undefined && (CREATE_REJECTIONS.has(code) || UPDATE_REJECTIONS.has(code));
 }
 
 export function parseSlackAddress(raw: string): { userId: string } | { channelId: string } {
@@ -172,8 +177,9 @@ export async function writeSlack<T extends WebAPICallResult>(
       });
     }
   } catch (error) {
-    const rejected = isDefiniteCreateRejection(error);
-    record?.(rejected ? "failed" : "unknown", messageId, slackError(error));
+    const code = slackError(error);
+    const rejected = isDefiniteCreateRejection(error) || (action === "update" && isPermanentUpdateRejection(code));
+    record?.(rejected ? "failed" : "unknown", messageId, code);
     if (!rejected && action === "post") throw new SlackPostUncertainError(error);
     throw error;
   }

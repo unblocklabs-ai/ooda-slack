@@ -18,6 +18,7 @@ import { ReplyWriter, type SlackWriteClients } from "./writer.js";
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
 const STALE_DM_ERRORS = new Set(["channel_not_found", "not_in_channel", "is_archived"]);
+const TERMINAL_CARD_DRAIN_MS = 500;
 
 function writeToken(cfg: SlackConfig): string {
   return cfg.userTokenReadOnly === false ? cfg.userToken ?? cfg.botToken : cfg.botToken;
@@ -63,6 +64,7 @@ export class SlackAdapter implements OodaMedium {
   private readonly senderNames = new Map<string, Promise<string>>();
   private dmChannels = new Map<string, Promise<string>>();
   private shutdown = new AbortController();
+  private terminalCards = new AbortController();
   private readonly enriching = new Map<string, { users: number; result?: ReturnType<SlackAdapter["enrich"]> }>();
   private readonly lifecycle = new SerialByKey();
   private readonly ingress = new SerialByKey();
@@ -80,7 +82,7 @@ export class SlackAdapter implements OodaMedium {
     this.web = new WebClient(this.cfg.botToken);
     this.postWeb = postClient(writeToken(this.cfg));
     this.userWeb = this.cfg.userToken ? new WebClient(this.cfg.userToken) : undefined;
-    this.cards = new ChildCardPresenter(host, () => this.posting());
+    this.cards = new ChildCardPresenter(host, () => this.posting(), () => this.terminalCards.signal);
   }
 
   get config(): SlackConfig { return this.cfg; }
@@ -101,18 +103,19 @@ export class SlackAdapter implements OodaMedium {
     const auth = await this.web.auth.test();
     if (!auth.ok || !auth.user_id) throw new Error("Slack auth.test did not return the bot user ID");
     const socket = new SocketModeClient({ appToken: this.cfg.appToken });
-    if (this.shutdown.signal.aborted) this.shutdown = new AbortController();
+    if (this.shutdown.signal.aborted) {
+      this.shutdown = new AbortController();
+      this.terminalCards = new AbortController();
+    }
     this.bot = { userId: auth.user_id, botId: auth.bot_id, teamId: auth.team_id };
     this.socket = socket;
     socket.on("message", this.onSocketEvent);
     socket.on("app_mention", this.onSocketEvent);
-    this.unsubscribeChildren = this.host.children.onEvent((event) => {
-      const write = this.cards.onEvent(event);
-      if (write) return this.track(write, "Slack subagent card write failed");
-    });
+    this.unsubscribeChildren = this.host.children.onEvent((event) => this.cards.onEvent(event));
     try {
       this.recoverIngress(this.cfg);
       await socket.start();
+      this.cards.resume();
     } catch (error) {
       await this.disconnect().catch(() => {});
       throw error;
@@ -132,21 +135,32 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private async disconnect(abortReason = "Slack adapter stopped while opening a DM", keepCards = false): Promise<void> {
-    this.shutdown.abort(new Error(abortReason));
-    this.dmChannels = new Map();
     const socket = this.socket;
-    if (!socket) return;
-    this.bot = undefined;
     this.socket = undefined;
-    socket.off("message", this.onSocketEvent);
-    socket.off("app_mention", this.onSocketEvent);
+    this.bot = undefined;
+    socket?.off("message", this.onSocketEvent);
+    socket?.off("app_mention", this.onSocketEvent);
     this.unsubscribeChildren?.();
     this.unsubscribeChildren = undefined;
+
+    const reason = new Error(abortReason);
+    this.shutdown.abort(reason);
+    const terminal = this.cards.prepareToStop();
+    if (terminal) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, TERMINAL_CARD_DRAIN_MS); });
+      await Promise.race([terminal, deadline]);
+      clearTimeout(timer);
+    }
+    this.terminalCards.abort(reason);
+    const cardsStopped = this.cards.stop(keepCards);
+    this.dmChannels = new Map();
+    if (!socket) return cardsStopped;
     try {
       await socket.disconnect();
     } finally {
       while (this.pending.size) await Promise.all(this.pending);
-      if (!keepCards) this.cards.reset();
+      await cardsStopped;
     }
   }
 
@@ -158,6 +172,7 @@ export class SlackAdapter implements OodaMedium {
         || next.accountId !== previous.accountId;
       if (credentialsChanged && (!next.appToken || !next.botToken)) throw new Error("Slack appToken and botToken are required");
       const reconnect = credentialsChanged && Boolean(this.socket);
+      if (previous.subagentCards && !next.subagentCards) this.cards.onConfigReload(false);
       if (reconnect) await this.disconnect("Slack delivery credentials changed while opening a DM", next.accountId === previous.accountId);
       const previousWeb = this.web;
       const previousPostWeb = this.postWeb;
@@ -166,6 +181,9 @@ export class SlackAdapter implements OodaMedium {
       if (writeToken(next) !== writeToken(previous)) this.postWeb = postClient(writeToken(next));
       if (next.userToken !== previous.userToken) this.userWeb = next.userToken ? new WebClient(next.userToken) : undefined;
       this.cfg = next;
+      if (next.subagentCards && (!previous.subagentCards || next.subagentCardUpdateIntervalMs !== previous.subagentCardUpdateIntervalMs)) {
+        this.cards.onConfigReload(true);
+      }
       if (this.postWeb !== previousPostWeb || next.accountId !== previous.accountId) this.dmChannels = new Map();
       if (credentialsChanged || this.userWeb !== previousUserWeb) this.senderNames.clear();
       this.trimSenderNames(next.nameCacheMax);

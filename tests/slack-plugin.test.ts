@@ -526,6 +526,7 @@ test("classifies a deterministic DM, channel or group route; per-channel mode ov
 
 test("numeric Slack config rejects bad budgets by field and preserves zero", () => {
   const defaults = normalizeSlackConfig({}, stateDir);
+  assert.equal(defaults.subagentCardUpdateIntervalMs, 20_000);
   const unset = normalizeSlackConfig({ enrichmentTimeoutMs: null, dmOpenTimeoutMs: null }, stateDir);
   assert.equal(unset.enrichmentTimeoutMs, defaults.enrichmentTimeoutMs);
   assert.equal(unset.dmOpenTimeoutMs, defaults.dmOpenTimeoutMs);
@@ -541,6 +542,7 @@ test("numeric Slack config rejects bad budgets by field and preserves zero", () 
   for (const [field, value] of [
     ["enrichmentTimeoutMs", "abc"], ["dmOpenTimeoutMs", " "], ["streamThrottleMs", "-1"],
     ["rateLimitMaxWaitMs", String(MAX_TIMER_MS + 1)], ["subagentCardDelayMs", "0.5"],
+    ["subagentCardUpdateIntervalMs", "-1"],
     ["toolDownloadTimeoutMs", Infinity], ["turnPresenceSec", NaN], ["streamBufferSize", -1],
     ["initialHistoryLimit", -1], ["downloadMaxBytes", -1], ["rateLimitMaxAttempts", 1.5],
     ["nameCacheMax", -1], ["taskCardTitleMaxChars", -1], ["taskCardOutputMaxChars", -1], ["taskCardBodyMaxChars", -1],
@@ -1088,9 +1090,155 @@ function researchChild(): ChildRunInfo {
   return {
     runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
     runner: "fixture", model: null, status: "running", medium: "slack", accountId: "default", channelId: "C123", threadId: "1.0",
-    cardMessageId: null, startedAt: 1, endedAt: null, resultText: null, error: null,
+    cardMessageId: null, startedAt: Date.now(), endedAt: null, resultText: null, error: null,
   };
 }
+
+function childProgress(child: ChildRunInfo) {
+  const { runId, childSessionId, parentSessionId, label } = child;
+  return { type: "progress", runId, childSessionId, parentSessionId, label } as const;
+}
+
+test("a 20-event tool burst updates one card at the default cadence, with one edit in flight", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true });
+  const child = { ...researchChild(), startedAt: Date.now() - 232_000 };
+  const progress = childProgress(child);
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const hold = gate();
+  await f.start();
+  await publish({ type: "spawned", child });
+  await publish({ ...progress, statusText: "[verify] Slice verified" });
+  try {
+    for (let i = 0; i < 19; i++) await publish({ ...progress, toolName: "codemode", durationMs: 1, isError: false });
+    // Exact legacy events from ooda-harness's SubagentManager.progress.
+    await publish({ ...progress, statusText: "Started bash" });
+    t.mock.timers.tick(19_999);
+    assert.equal(updates().length, 1);
+    f.controls.slack = async (method) => { if (method === "chat.update" && updates().length === 2) await hold.promise; };
+    t.mock.timers.tick(1);
+    await settle();
+    assert.equal(updates().length, 2);
+    assert.match(String(updates()[1].args.text), /Slice verified · Running a command \(4m 12s\)/);
+    assert.doesNotMatch(JSON.stringify(updates()[1].args), /secret|codemode/);
+
+    await publish({ ...progress, toolName: "read", durationMs: 3, isError: false });
+    const toolEnd = { ...progress, activityKind: "tool_end", toolName: "web_search", statusText: "tool trace" };
+    await publish(toolEnd);
+    await publish({ ...progress, toolName: "codemode", durationMs: 20, isError: false });
+    t.mock.timers.tick(20_000);
+    await settle();
+    assert.equal(updates().length, 2, "no overlapping edit while Slack has not acknowledged the previous one");
+    hold.resolve();
+    await settle();
+    t.mock.timers.tick(20_000);
+    await settle();
+    assert.equal(updates().length, 3);
+    assert.match(String(updates()[2].args.text), /Slice verified · Searched the web \(4m 52s\)/);
+
+    const toolStart = { ...progress, activityKind: "tool_start", toolName: "private-tool", statusText: "private-tool input" };
+    await publish(toolStart);
+    await publish({ ...progress, statusText: "Unclassified runner status" });
+    assert.equal(updates().length, 3, "structured tool starts are routine, not milestones");
+    t.mock.timers.tick(20_000);
+    await settle();
+    assert.equal(updates().length, 4);
+    assert.match(String(updates()[3].args.text), /\[verify\] Slice verified · Working with tools/);
+    assert.doesNotMatch(JSON.stringify(updates()[3].args), /private-tool|Unclassified/);
+    assert.ok(updates().every(({ args }) => args.ts === f.cardIds.get(child.runId)));
+    assert.equal(f.messages.size, 1);
+  } finally {
+    hold.resolve();
+  }
+});
+
+test("milestones and terminal cards bypass a pending cadence timer without overlapping an edit", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  await f.start();
+  for (const [status, outcome] of [["completed", "Found it"], ["failed", "Search timed out"], ["killed", "Stopped"]] as const) {
+    const child = { ...researchChild(), runId: status };
+    const progress = childProgress(child);
+    await publish({ type: "spawned", child });
+    const before = updates().length;
+    await publish({ ...progress, toolName: "web_search", durationMs: 1, isError: false });
+    assert.equal(updates().length, before);
+    const hold = gate();
+    f.controls.slack = async (method) => { if (method === "chat.update" && updates().length === before + 1) await hold.promise; };
+    try {
+      const activity = { ...progress, activityKind: "milestone", statusText: "[verify] Checking the result" };
+      const milestone = publish(activity);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(updates().length, before + 1, "milestone must write without advancing the clock");
+      assert.match(String(updates().at(-1)?.args.text), /\[verify\] Checking the result/);
+      const terminal = publish({ type: "ended", child: { ...child, status, endedAt: Date.now(),
+        resultText: status === "completed" ? outcome : null, error: status === "failed" ? outcome : null } });
+      assert.equal(updates().length, before + 1);
+      hold.resolve();
+      await Promise.all([milestone, terminal]);
+      assert.equal(updates().length, before + 2, "terminal edit must follow the in-flight edit without a timer");
+      const terminalText = f.messages.get(f.cardIds.get(child.runId)!);
+      assert.match(terminalText ?? "", new RegExp(`— ${status === "killed" ? "cancelled" : status}`));
+      assert.match(terminalText ?? "", new RegExp(outcome));
+    } finally {
+      hold.resolve();
+    }
+    t.mock.timers.tick(20_000);
+    assert.equal(updates().length, before + 2, "terminal cards must not leave a scheduled edit");
+  }
+});
+
+test("scheduled edits record update receipts, report failures, and are cancelled on shutdown", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: "125" });
+  const warn = t.mock.method(f.host.logger, "warn");
+  const child = researchChild();
+  const progress = childProgress(child);
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  f.controls.slack = async (method) => {
+    if (method === "chat.update" && updates().length === 1) throw slackPlatformError("cant_update_message");
+  };
+  await f.start();
+  await publish({ type: "spawned", child });
+  await publish({ ...progress, toolName: "web_search", durationMs: 3 });
+  t.mock.timers.tick(124);
+  assert.equal(updates().length, 0);
+  t.mock.timers.tick(1);
+  await settle();
+  const messageId = f.cardIds.get(child.runId);
+  assert.ok(messageId);
+  assert.equal(warn.mock.calls.length, 1);
+  assert.equal(warn.mock.calls[0].arguments[1]?.runId, child.runId);
+  assert.equal(warn.mock.calls[0].arguments[1]?.messageId, messageId);
+  assert.equal(warn.mock.calls[0].arguments[1]?.slackError, "cant_update_message");
+  await publish({ ...progress, statusText: "[verify] Recovered" });
+  const edits = f.intents.filter(({ platformReceipt }) => platformReceipt?.action === "update");
+  assert.deepEqual(edits.map(({ status, platformReceipt }) => [status, platformReceipt?.messageId, platformReceipt?.error]), [
+    ["in_flight", messageId, undefined], ["failed", messageId, "cant_update_message"],
+    ["in_flight", messageId, undefined], ["committed", messageId, undefined],
+  ]);
+  assert.equal(edits[0].operationId, edits[1].operationId);
+  assert.equal(edits[2].operationId, edits[3].operationId);
+  assert.notEqual(edits[0].operationId, edits[2].operationId);
+  assert.ok(edits.every(({ sessionId, runId, target }) => sessionId === child.parentSessionId && runId === child.runId
+    && target.threadId === child.threadId && target.channelId === child.channelId && target.accountId === child.accountId));
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+  assert.match(f.messages.get(messageId) ?? "", /Recovered/);
+
+  await publish({ ...progress, toolName: "read", durationMs: 1 });
+  await f.medium.stop();
+  assert.equal(f.childListeners.size, 0);
+  await f.start();
+  t.mock.timers.tick(125);
+  await settle();
+  assert.equal(updates().length, 2, "the old timer must not edit the card after restart");
+});
 
 test("native Slack receipts reset presence and unblock a child card, but SDK buffering does neither", async (t) => {
   const f = fixture(t, { subagentCards: true, turnPresenceSec: 0.15, streamBufferSize: 10 });
@@ -1162,23 +1310,71 @@ test("returning from dispatch does not release a child card before the final par
     assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => args.text), ["Parent"]);
     post.resolve();
     await card;
-    assert.deepEqual([...f.messages.values()], ["Parent", "Research — running"]);
+    assert.equal([...f.messages.values()][0], "Parent");
+    assert.match([...f.messages.values()][1], /^Research — running\nWorking \(\d+s\)$/);
   } finally {
     turn.resolve();
     post.resolve();
   }
 });
 
-test("subagent lifecycle serializes Block Kit updates onto a single persisted card", async (t) => {
-  const f = fixture(t, { subagentCards: true });
+test("stopping drops a child post waiting on its parent but drains an accepted terminal edit", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true, subagentCardDelayMs: 60_000 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const parent = gate();
+  const edit = gate();
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const child = researchChild();
+  f.controls.dispatch = async (input) => { await parent.promise; return done(input); };
+  f.controls.slack = async (method, args) => {
+    if (method === "chat.update" && String(args.text).includes("running")) await edit.promise;
+  };
+  let stopped = false;
+  let dropped = false;
+  await f.start();
+  try {
+    await publish({ type: "spawned", child });
+    await f.emit(event("1.0"));
+    await settle();
+    assert.equal(f.running.size, 1);
+    const waiting = publish({ type: "spawned", child: {
+      ...child, runId: "waiting", label: "Unstarted", parentSessionId: f.dispatches[0].sessionId,
+    } }).then(() => { dropped = true; });
+    const milestone = publish({ ...childProgress(child), statusText: "[check] Reviewing" });
+    await settle();
+    assert.equal(f.cardIds.size, 1, "the second child is waiting for its parent");
+    const terminal = publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+    const stop = f.medium.stop().then(() => { stopped = true; });
+    await settle();
+    assert.ok(dropped, "the waiting post must settle before its parent or delay timer does");
+    parent.resolve();
+    edit.resolve();
+    await settle();
+    assert.ok(stopped, "stop must finish without advancing the parent-delay clock");
+    await Promise.all([stop, waiting, milestone, terminal]);
+    const ts = f.cardIds.get(child.runId);
+    assert.match(f.messages.get(ts!) ?? "", /— completed/);
+    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+  } finally {
+    parent.resolve();
+    edit.resolve();
+    t.mock.timers.tick(60_000);
+  }
+});
+
+test("zero cadence updates the same task card immediately without exposing raw tool names", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
   await f.start();
   const child = researchChild();
-  const events: ChildLifecycleEvent[] = [
-    { type: "spawned", child },
-    { type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, toolName: "search", statusText: "Looking" },
-    { type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } },
-  ];
-  await Promise.all(events.flatMap((event) => [...f.childListeners].map((listener) => listener(event))));
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await publish({ type: "spawned", child });
+  const toolName = `private-${"secret".repeat(1_000)}`;
+  await publish({ type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent",
+    label: child.label, statusText: `Running ${toolName}` });
+  assert.match([...f.messages.values()][0], /Working with tools \(0s\)/);
+  await publish({ type: "ended", child: { ...child, status: "completed", endedAt: Date.now(), resultText: "Found it" } });
   const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
   assert.deepEqual(writes.map(({ method }) => method), ["chat.postMessage", "chat.update", "chat.update"]);
   const cardTs = f.cardIds.get(child.runId);
@@ -1186,31 +1382,13 @@ test("subagent lifecycle serializes Block Kit updates onto a single persisted ca
   assert.ok(cardTs);
   assert.equal(writes[1].args.ts, cardTs);
   assert.equal(writes[2].args.ts, cardTs);
-  assert.match(String(writes[1].args.text), /search ×1\n\nLooking/);
-  assert.deepEqual(writes[0].args.blocks, [
-    { type: "task_card", block_id: "child-run:1", task_id: "child-run", title: "Research", status: "in_progress" },
+  assert.doesNotMatch(JSON.stringify(writes[1].args), /private-|secret/);
+  const blocks = writes.map(({ args }) => (args.blocks as Record<string, unknown>[])[0]);
+  assert.deepEqual(blocks.map(({ type, task_id, status }) => [type, task_id, status]), [
+    ["task_card", child.runId, "in_progress"], ["task_card", child.runId, "in_progress"], ["task_card", child.runId, "complete"],
   ]);
-  assert.deepEqual(writes[2].args.blocks, [
-    {
-      type: "task_card",
-      block_id: "child-run:3",
-      task_id: "child-run",
-      title: "Research",
-      status: "complete",
-      details: {
-        type: "rich_text",
-        elements: [
-          { type: "rich_text_section", elements: [{ type: "text", text: "Looking" }] },
-          { type: "rich_text_section", elements: [{ type: "text", text: "\n" }] },
-          { type: "rich_text_section", elements: [{ type: "text", text: "Tools: search ×1" }] },
-        ],
-      },
-      output: { type: "rich_text", elements: [{ type: "rich_text_section", elements: [{ type: "text", text: "Found it" }] }] },
-    },
-  ]);
-  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "committed"]);
-  assert.equal(f.intents.at(-1)?.sessionId, "parent");
-  assert.equal(f.intents.at(-1)?.runId, "child-run");
+  assert.equal(new Set(blocks.map(({ block_id }) => block_id)).size, 3);
+  assert.match(JSON.stringify(blocks[2].output), /Found it/);
   await f.medium.stop();
   assert.equal(f.childListeners.size, 0);
 });
@@ -1228,8 +1406,17 @@ test("subagent lifecycle does not recreate a card Slack may have accepted", asyn
   await publish({ type: "spawned", child });
   await publish({ type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, statusText: "Looking" });
   await publish({ type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } });
+  // The event/API boundary can prove deduplication, but not that the card payload was released.
+  const presenter: { cards: ReadonlyMap<string, unknown> } = Reflect.get(f.medium, "cards");
+  const retained = presenter.cards.get(child.runId);
+  assert.ok(retained == null || typeof retained !== "object", "the uncertain run must not retain a card payload");
+  await f.medium.stop();
+  await f.start();
+  await publish({ type: "spawned", child });
+  await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Replayed terminal" } });
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), ["chat.postMessage"]);
-  assert.deepEqual([...f.messages.values()], ["Research — running"]);
+  assert.equal(f.messages.size, 1);
+  assert.match([...f.messages.values()][0], /^Research — running\nWorking \(\d+s\)$/);
   assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "unknown"]);
 });
 
@@ -1242,13 +1429,211 @@ test("subagent cards keep their creating Slack client across same-account token 
   const ts = f.cardIds.get(child.runId);
   assert.ok(ts);
   await f.reload({ userToken: "xoxp-progress" });
-  await publish({ type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, statusText: "Looking" });
+  await publish({ ...childProgress(child), statusText: "[search] Looking" });
   await f.reload({ userToken: "xoxp-final", botToken: "xoxb-reconnect" });
   await publish({ type: "ended", child: { ...child, cardMessageId: ts, status: "completed", endedAt: 2, resultText: "Found it" } });
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method, token, args }) => [method, token, args.ts]), [
     ["chat.postMessage", "xoxp-original", undefined], ["chat.update", "xoxp-original", ts], ["chat.update", "xoxp-original", ts],
   ]);
-  assert.equal(f.messages.get(ts), "Research — completed\nFound it");
+  assert.equal(f.messages.get(ts), "Research — completed\n[search] Looking · Finished (0s)\nFound it");
+});
+
+test("terminal updates recover on the original timestamp after a rejected or unconfirmed edit", { timeout: 5_000 }, async (t) => {
+  const messages = new Map<string, string>();
+  const attempted = new Set<string>();
+  const api = await slackServer(t, async (request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/auth.test") {
+      response.end(JSON.stringify({ ok: true, user_id: "UBOT" }));
+      return;
+    }
+    const args = new URLSearchParams(await readStreamText(request));
+    const text = args.get("text") ?? "";
+    if (request.url === "/api/chat.postMessage") {
+      const ts = `1725550001.00000${messages.size + 1}`;
+      messages.set(ts, text);
+      response.end(JSON.stringify({ ok: true, ts }));
+      return;
+    }
+    const ts = args.get("ts") ?? "";
+    if (request.url !== "/api/chat.update" || !messages.has(ts)) {
+      response.end(JSON.stringify({ ok: false, error: "message_not_found" }));
+      return;
+    }
+    if (!attempted.has(ts)) {
+      attempted.add(ts);
+      if (ts.endsWith("1")) {
+        response.writeHead(429, { "retry-after": "0" }).end();
+      } else {
+        messages.set(ts, text); // Slack applied it, but the receipt was lost.
+        response.destroy();
+      }
+      return;
+    }
+    messages.set(ts, text);
+    response.end(JSON.stringify({ ok: true, ts }));
+  });
+  const f = fixture(t, { subagentCards: true }, false, api);
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  for (const [runId, receipt] of [["rate-limited", "failed"], ["unknown", "unknown"]] as const) {
+    const child = { ...researchChild(), runId };
+    await publish({ type: "spawned", child });
+    const ts = f.cardIds.get(child.runId);
+    assert.ok(ts);
+    await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+    const updates = f.calls.filter(({ method, args }) => method === "chat.update" && args.ts === ts);
+    assert.equal(updates.length, 2, "terminal edit must be retried on the original timestamp");
+    assert.equal(updates[0].args.text, updates[1].args.text);
+    assert.match(messages.get(ts) ?? "", /— completed[\s\S]*Found it/);
+    const receipts = f.intents.filter((intent) => intent.runId === runId && intent.platformReceipt?.action === "update");
+    assert.deepEqual(receipts.map(({ status }) => status), ["in_flight", receipt, "in_flight", "committed"]);
+  }
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 2, "only the original cards were posted");
+});
+
+test("adapter shutdown aborts terminal edit backoff without another write", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  f.controls.slack = async (method) => {
+    if (method === "chat.update") throw Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError, retryAfter: 30 });
+  };
+  await f.start();
+  await publish({ type: "spawned", child });
+  let settled = false;
+  const terminal = publish({ type: "ended", child: { ...child, status: "completed" } }).then(() => { settled = true; });
+  await until(() => f.intents.some(({ status }) => status === "failed"));
+  assert.equal(settled, false, "the terminal state remains pending during Retry-After");
+  let stopped = false;
+  const stop = f.medium.stop().then(() => { stopped = true; });
+  await until(() => stopped);
+  await Promise.all([terminal, stop]);
+  assert.equal(updates().length, 1);
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+});
+
+test("credential reconnect drains short terminal retries and resumes interrupted edits on the original card", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  const quick = researchChild();
+  const slow = { ...researchChild(), runId: "slow-terminal" };
+  await publish({ type: "spawned", child: quick });
+  await publish({ type: "spawned", child: slow });
+  const quickTs = f.cardIds.get(quick.runId);
+  const slowTs = f.cardIds.get(slow.runId);
+  assert.ok(quickTs && slowTs);
+  const attempts: [unknown, number][] = [];
+  f.controls.slack = async (method, { ts }) => {
+    if (method !== "chat.update") return;
+    const first = !attempts.some(([messageId]) => messageId === ts);
+    attempts.push([ts, f.connects]);
+    if (first) throw Object.assign(new Error("rate limit"), {
+      code: ErrorCode.RateLimitedError, retryAfter: ts === quickTs ? 0 : 30,
+    });
+  };
+  const terminal = Promise.all([quick, slow].map((child) => publish({
+    type: "ended", child: { ...child, status: "completed", resultText: "Found it" },
+  })));
+  await until(() => f.intents.filter(({ status }) => status === "failed").length === 2);
+  await f.reload({ botToken: "xoxb-reconnect" });
+  await terminal;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(attempts, [[quickTs, 1], [slowTs, 1], [quickTs, 1], [slowTs, 2]]);
+  assert.match(f.messages.get(quickTs) ?? "", /— completed[\s\S]*Found it/);
+  assert.match(f.messages.get(slowTs) ?? "", /— completed[\s\S]*Found it/);
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 2);
+});
+
+test("live card policy reschedules pending edits and cancels them when disabled", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true });
+  const child = researchChild();
+  const progress = childProgress(child);
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await f.start();
+  await publish({ type: "spawned", child });
+  await publish({ ...progress, toolName: "read", durationMs: 1 });
+  await f.reload({ subagentCardUpdateIntervalMs: 125, subagentCardStyle: "section" });
+  t.mock.timers.tick(124);
+  await settle();
+  assert.equal(updates().length, 0);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(updates().length, 1, "the pending edit must use the new cadence");
+  assert.match(JSON.stringify(updates()[0].args.blocks), /"type":"section"/);
+
+  await publish({ ...progress, toolName: "web_search", durationMs: 1 });
+  await f.reload({ subagentCards: false });
+  await f.reload({ subagentCards: true });
+  t.mock.timers.tick(20_000);
+  await settle();
+  assert.equal(updates().length, 1, "re-enabling cards must not revive a cancelled edit");
+  await f.reload({ subagentCards: false });
+  await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+  assert.equal(updates().length, 2, "disabling routine cards must not strand a visible card in running");
+  assert.match(f.messages.get(f.cardIds.get(child.runId)!) ?? "", /— completed/);
+});
+
+test("disabling cards cancels an unstarted milestone behind an in-flight edit", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  const release = gate();
+  await f.start();
+  await publish({ type: "spawned", child });
+  f.controls.slack = async (method) => {
+    if (method === "chat.update" && updates().length === 1) await release.promise;
+  };
+  const first = publish({ ...childProgress(child), statusText: "[verify] Checking" });
+  try {
+    await until(() => updates().length === 1);
+    const queued = publish({ ...childProgress(child), statusText: "[verify] Verified" });
+    await f.reload({ subagentCards: false });
+    release.resolve();
+    await Promise.all([first, queued]);
+    assert.equal(updates().length, 1, "the queued milestone must not reach Slack");
+    await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Done" } });
+    assert.equal(updates().length, 2, "finalizing an existing card still runs");
+    const finalText = f.messages.get(f.cardIds.get(child.runId)!) ?? "";
+    assert.doesNotMatch(finalText, /\[verify\] Verified/, "the cancelled milestone text must not leak onto the terminal card");
+    assert.match(finalText, /\[verify\] Checking/, "the last rendered milestone stays intact");
+  } finally {
+    release.resolve();
+  }
+});
+
+test("stop does not hang on a stalled non-terminal progress edit ahead of a terminal update", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  const stalled = gate();
+  await f.start();
+  await publish({ type: "spawned", child });
+  f.controls.slack = async (method) => {
+    if (method === "chat.update" && updates().length === 1) await stalled.promise;
+  };
+  void publish({ ...childProgress(child), statusText: "[step] Stalling" });
+  try {
+    await until(() => updates().length === 1);
+    void publish({ type: "ended", child: { ...child, status: "completed", resultText: "Finished cleanly" } });
+    const started = Date.now();
+    await f.medium.stop();
+    assert.ok(Date.now() - started < 750, "stop must abort the stalled progress edit at the drain deadline instead of hanging");
+    stalled.resolve();
+    await f.start();
+    await until(() => (f.messages.get(f.cardIds.get(child.runId)!) ?? "").includes("— completed"));
+    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1, "must resume on original card without reposting");
+  } finally {
+    stalled.resolve();
+  }
 });
 
 test("Slack invalid_blocks falls back from task_card to section for the rest of the child card lifecycle", async (t) => {
@@ -1269,7 +1654,32 @@ test("Slack invalid_blocks falls back from task_card to section for the rest of 
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method, args }) => [method, blockType(args)]), [
     ["chat.postMessage", "task_card"], ["chat.postMessage", "section"], ["chat.update", "section"],
   ]);
-  assert.deepEqual([...f.messages], [[f.cardIds.get(child.runId), "Research — completed\nFound it"]]);
+  assert.deepEqual([...f.messages], [[f.cardIds.get(child.runId), "Research — completed\nFinished (0s)\nFound it"]]);
+});
+
+test("shutdown does not start a fallback post after the original child card is rejected", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const response = gate();
+  const posts = () => f.calls.filter(({ method }) => method === "chat.postMessage");
+  f.controls.slack = async (method) => {
+    if (method === "chat.postMessage" && posts().length === 1) {
+      await response.promise;
+      throw slackPlatformError("invalid_blocks");
+    }
+  };
+  await f.start();
+  const child = researchChild();
+  const spawn = Promise.all([...f.childListeners].map((listener) => listener({ type: "spawned", child })));
+  try {
+    await until(() => posts().length === 1);
+    const stop = f.medium.stop();
+    await until(() => f.childListeners.size === 0);
+    response.resolve();
+    await Promise.all([stop, spawn]);
+    assert.equal(posts().length, 1);
+  } finally {
+    response.resolve();
+  }
 });
 
 test("section cards do not repeat a rejected section post", async (t) => {
