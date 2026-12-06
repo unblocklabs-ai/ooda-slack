@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
@@ -14,6 +15,7 @@ import type {
   OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, ToolCallContext,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig, type SlackDirectory } from "@unblocklabs/ooda-slack";
+import { SlackMessageSlot } from "../dist/slot.js";
 
 const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open", requireMention: false, allowSilentReply: false };
 const stateDir = fileURLToPath(new URL("../dist/", import.meta.url));
@@ -444,7 +446,7 @@ test("startup recovers queued Slack ingress in sequence without re-ACKing or rep
     return done(input, "Second");
   };
   await f.medium.start();
-  await f.medium.stop();
+  await until(() => [...f.messages.values()].includes("Second"));
   assert.deepEqual(f.dispatches.map(({ ingressEventId, prompt, cleanUserText }) => [ingressEventId, prompt, cleanUserText]), [
     [old.eventId, old.prompt, "claim miss"], ["queued-2", "prior thread history\n\nreply", "reply"], ["queued-3", "[Attached file: notes.txt]", ""],
   ]);
@@ -472,6 +474,27 @@ test("simultaneous message and app_mention share a single attachment download", 
   assert.equal(download.mock.callCount(), 1);
   assert.equal((await readdir(dir)).length, 1);
   assert.equal(f.committed.get("slack:default:C123:1.0")?.attachments?.[0]?.name, "notes.txt");
+});
+
+test("a later duplicate removes its own attachment without removing the committed copy", async (t) => {
+  const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const f = fixture(t, { downloadsDir: dir });
+  const download = t.mock.method(globalThis, "fetch", async () => new Response("attachment"));
+  const message = event("1.0", {
+    files: [{ id: "F123", name: "notes.txt", url_private: "https://files.slack.com/notes.txt" }],
+  });
+  await f.start();
+  await f.emit(message);
+  // Wait until the first receive is no longer sharing its enrichment.
+  await delay(0);
+  const retained = await readdir(dir);
+  assert.equal(retained.length, 1);
+  await f.emit(message);
+  await f.medium.stop();
+  assert.equal(download.mock.callCount(), 2);
+  assert.equal(f.dispatches.length, 1);
+  assert.deepEqual(await readdir(dir), retained);
 });
 
 test("thread broadcasts are admitted to their original thread", async (t) => {
@@ -543,6 +566,7 @@ test("numeric Slack config rejects bad budgets by field and preserves zero", () 
     ["enrichmentTimeoutMs", "abc"], ["dmOpenTimeoutMs", " "], ["streamThrottleMs", "-1"],
     ["rateLimitMaxWaitMs", String(MAX_TIMER_MS + 1)], ["subagentCardDelayMs", "0.5"],
     ["subagentCardUpdateIntervalMs", "-1"],
+    ["subagentCardEditTimeoutMs", "-1"], ["subagentCardTerminalMaxAttempts", 1.5], ["replyFlushTimeoutMs", "-1"],
     ["toolDownloadTimeoutMs", Infinity], ["turnPresenceSec", NaN], ["streamBufferSize", -1],
     ["initialHistoryLimit", -1], ["downloadMaxBytes", -1], ["rateLimitMaxAttempts", 1.5],
     ["nameCacheMax", -1], ["taskCardTitleMaxChars", -1], ["taskCardOutputMaxChars", -1], ["taskCardBodyMaxChars", -1],
@@ -599,6 +623,45 @@ test("first threads only the first implicit reply, all threads every reply, off 
     assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").slice(-3).map(({ args }) => args.thread_ts), expected);
   }
 });
+
+for (const first of ["tool", "draft"] as const) {
+  test(`first-reply claims release rejected ${first} writes but reserve unconfirmed ones`, async (t) => {
+    const f = fixture(t, { replyToMode: "first", nativeStreaming: false });
+    await f.start();
+    for (const [ts, code] of [["1.0", "invalid_blocks"], ["2.0", "internal_error"]] as const) {
+      const from = f.calls.length;
+      const fromIntent = f.intents.length;
+      const warningCount = f.warnings.length;
+      f.controls.slack = async (method, args) => {
+        if (method === "chat.postMessage" && args.text === "first") throw slackPlatformError(code);
+      };
+      f.controls.dispatch = async (input) => {
+        if (first === "tool") {
+          await assert.rejects(f.tool("message", { action: "send", text: "first" }, input));
+        } else {
+          input.onEvent?.({ type: "delta", text: "first" });
+          await until(() => f.warnings.length > warningCount);
+        }
+        await f.tool("message", { action: "send", text: `second ${ts}` }, input);
+        return done(input, first === "draft" && code === "internal_error" ? "NO_REPLY" : `final ${ts}`);
+      };
+      await f.emit(event(ts));
+      const finalSent = first !== "draft" || code !== "internal_error";
+      await until(() => [...f.messages.values()].includes(finalSent ? `final ${ts}` : `second ${ts}`));
+      assert.deepEqual(f.calls.slice(from).filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.text, args.thread_ts]), [
+        ["first", ts], [`second ${ts}`, code === "invalid_blocks" ? ts : undefined],
+        ...(finalSent ? [[`final ${ts}`, undefined]] : []),
+      ]);
+      if (first === "draft" && code === "invalid_blocks") {
+        const failed = f.intents.slice(fromIntent).find(({ status }) => status === "failed");
+        const committed = f.intents.at(-1);
+        assert.equal(failed?.target.threadId, ts);
+        assert.equal(committed?.target.threadId, undefined);
+        assert.notEqual(failed?.operationId, committed?.operationId, "the new target needs its own durable intent");
+      }
+    }
+  });
+}
 
 test("authenticated file shares reach commit and dispatch; external hosts never receive the bot token", async (t) => {
   const dir = await mkdtemp(`${stateDir}slack-fixture-`);
@@ -784,7 +847,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     releasePost.resolve();
     releaseTurn.resolve();
   }
-  await f.medium.stop();
+  await until(() => f.messages.size > 1 && f.intents.at(-1)?.status === "committed");
   assert.ok(f.messages.size > 1);
   assert.equal([...f.messages.values()].join(""), "*hello* and done" + tail);
   for (const chunk of f.messages.values()) {
@@ -829,13 +892,192 @@ test("finish never reposts a streamed segment Slack may have accepted", async (t
   } finally {
     turn.resolve();
   }
-  await f.medium.stop();
+  await until(() => f.warnings.includes("Slack skipped final render for an unconfirmed message"));
   assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
   assert.deepEqual([...f.messages.values()], ["Draft"]);
   assert.equal(new Set(f.intents.map(({ operationId }) => operationId)).size, 1);
   assert.equal(f.intents.at(-1)?.status, "unknown");
   assert.equal(f.intents.at(-1)?.runId, "run-1");
   assert.ok(f.warnings.includes("Slack skipped final render for an unconfirmed message"));
+});
+
+test("a concurrent render defers and an aborted create is never retried", async () => {
+  const slot = new SlackMessageSlot();
+  const receipt = Promise.withResolvers<string>();
+  let attempts = 0;
+  const delivery = {
+    post: () => { attempts++; return receipt.promise; },
+    update: async () => { assert.fail("no message timestamp was confirmed"); },
+  };
+  const creating = slot.render("draft", delivery);
+  assert.deepEqual(await slot.render("final", delivery), { kind: "deferred" });
+  receipt.reject(new DOMException("Aborted", "AbortError"));
+  await assert.rejects(creating, { name: "AbortError" });
+  assert.equal((await slot.render("final", delivery)).kind, "uncertain");
+  assert.equal(attempts, 1);
+});
+
+test("a deleted draft gets a fresh final post", async (t) => {
+  const f = fixture(t, { nativeStreaming: false });
+  const turn = gate();
+  f.controls.slack = async (method, args) => {
+    if (method === "chat.update" && !f.messages.has(String(args.ts))) throw slackPlatformError("message_not_found");
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Draft" });
+    await turn.promise;
+    return done(input, "Complete answer");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.messages.size === 1);
+    f.messages.clear();
+  } finally {
+    turn.resolve();
+  }
+  await until(() => f.messages.size === 1);
+  assert.deepEqual([...f.messages.values()], ["Complete answer"]);
+  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), [
+    "chat.postMessage", "chat.update", "chat.postMessage",
+  ]);
+});
+
+test("a timed-out draft edit cannot overwrite a final posted after confirmed deletion", async (t) => {
+  const finished = gate();
+  const deletion = gate();
+  let applyStalled: (() => void) | undefined;
+  let cancelled = false;
+  const messages = new Map<string, string>();
+  const slackApiUrl = await slackServer(t, async (req, res) => {
+    const method = req.url?.split("/").at(-1);
+    const body = new URLSearchParams(await readStreamText(req));
+    const text = body.get("text") ?? "";
+    const ts = body.get("ts") ?? (text === "Draft" ? "draft-ts" : "final-ts");
+    res.setHeader("content-type", "application/json");
+    if (method === "auth.test") {
+      res.end(JSON.stringify({ ok: true, user_id: "UBOT" }));
+      return;
+    }
+    if (method === "chat.update" && text === "Draft + late edit") {
+      res.once("close", () => { cancelled = true; });
+      applyStalled = () => { if (messages.has(ts)) messages.set(ts, text); };
+      return;
+    }
+    if (method === "chat.delete") {
+      assert.equal(ts, "draft-ts");
+      await deletion.promise;
+      messages.delete(ts);
+    } else {
+      messages.set(ts, text);
+    }
+    res.end(JSON.stringify({ ok: true, ts }));
+  });
+  const f = fixture(t, { nativeStreaming: false, streamThrottleMs: 0, replyFlushTimeoutMs: 100 }, false, slackApiUrl);
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Draft" });
+    await finished.promise;
+    return done(input, "Final");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => messages.has("draft-ts"));
+    f.dispatches[0].onEvent?.({ type: "delta", text: " + late edit" });
+    await until(() => applyStalled);
+    finished.resolve();
+    await until(() => cancelled && f.calls.some(({ method }) => method === "chat.delete"));
+    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1, "wait for deletion acknowledgement");
+    deletion.resolve();
+    await until(() => messages.has("final-ts"));
+    applyStalled!();
+    assert.deepEqual([...messages], [["final-ts", "Final"]]);
+  } finally {
+    finished.resolve();
+    deletion.resolve();
+  }
+});
+
+for (const stalled of ["chat.postMessage", "chat.update", "chat.delete"] as const) {
+  test(`legacy finish cancels stalled ${stalled} at HTTP with no flush deadline`, async (t) => {
+    const finish = gate();
+    let releaseRequest: (() => void) | undefined;
+    let closed = false;
+    let stopped = false;
+    let updates = 0;
+    const api = await slackServer(t, async (req, res) => {
+      const method = req.url?.split("/").at(-1);
+      const args = new URLSearchParams(await readStreamText(req));
+      const reply = () => res.end(JSON.stringify({ ok: true, user_id: "UBOT", ts: "legacy-draft" }));
+      res.setHeader("content-type", "application/json");
+      if (method === "chat.update" && ++updates === 1) {
+        res.writeHead(429, { "retry-after": "0" }).end();
+      } else if (method === stalled && args.get("text") !== "Draft") {
+        res.once("close", () => { closed = true; });
+        releaseRequest = reply;
+      } else {
+        reply();
+      }
+    });
+    const f = fixture(t, { nativeStreaming: false, replyFlushTimeoutMs: 0, rateLimitMaxAttempts: 2 }, false, api);
+    f.controls.dispatch = async (input) => {
+      if (stalled !== "chat.postMessage") input.onEvent?.({ type: "delta", text: "Draft" });
+      await finish.promise;
+      return done(input, stalled === "chat.delete" ? "NO_REPLY" : "Final");
+    };
+    let shutdown: Promise<void> | undefined;
+    await f.start();
+    try {
+      await f.emit();
+      if (stalled !== "chat.postMessage") await until(() => f.intents.at(-1)?.status === "committed");
+      finish.resolve();
+      await until(() => releaseRequest);
+      shutdown = (stalled === "chat.delete" ? f.reload({ botToken: "xoxb-reconnect" }) : f.medium.stop())
+        .then(() => { stopped = true; });
+      await until(() => stopped && closed);
+      if (stalled === "chat.update") {
+        assert.deepEqual(f.calls.filter(({ method }) => method === stalled).map(({ args }) => args.ts), ["legacy-draft", "legacy-draft"]);
+      }
+    } finally {
+      finish.resolve();
+      releaseRequest?.();
+      await shutdown;
+    }
+  });
+}
+
+test("a payload-rejected draft edit retains its timestamp for correction or NO_REPLY", async (t) => {
+  const f = fixture(t, { nativeStreaming: false, streamThrottleMs: 0 });
+  await f.start();
+  for (const final of ["Corrected", "NO_REPLY"]) {
+    const turn = gate();
+    f.controls.slack = async (method, args) => {
+      if (method === "chat.update" && args.text === "Draft rejected") throw slackPlatformError("invalid_arguments");
+    };
+    f.controls.dispatch = async (input) => {
+      input.onEvent?.({ type: "delta", text: "Draft" });
+      await turn.promise;
+      return done(input, final);
+    };
+    const from = f.calls.length;
+    try {
+      await f.emit(event(final === "Corrected" ? "1.0" : "2.0"));
+      await until(() => [...f.messages.values()].includes("Draft"));
+      const ts = [...f.messages].find(([, text]) => text === "Draft")?.[0];
+      assert.ok(ts);
+      const warnings = f.warnings.length;
+      f.dispatches.at(-1)?.onEvent?.({ type: "delta", text: " rejected" });
+      await until(() => f.warnings.length > warnings || f.calls.some(({ args }) => args.text === "Draft rejected" && args.ts === ts));
+      turn.resolve();
+      await until(() => (final === "Corrected" ? f.messages.get(ts) === final : !f.messages.has(ts))
+        || f.calls.slice(from).filter(({ method }) => method === "chat.postMessage").length > 1);
+      assert.deepEqual(f.calls.slice(from).filter(({ method }) => method.startsWith("chat.")).map(({ method, args }) => [method, args.ts]), [
+        ["chat.postMessage", undefined], ["chat.update", ts], [final === "Corrected" ? "chat.update" : "chat.delete", ts],
+      ]);
+    } finally {
+      turn.resolve();
+    }
+  }
 });
 
 test("silent turns are nudged in the active session, and noReply clears a streamed draft", async (t) => {
@@ -855,9 +1097,41 @@ test("silent turns are nudged in the active session, and noReply clears a stream
   } finally {
     finish.resolve();
   }
-  await f.medium.stop();
+  await until(() => f.messages.size === 0);
   assert.equal(f.messages.size, 0);
   assert.equal(f.steers.length, 1);
+});
+
+test("presence re-arms on the first event after a turn waited longer than the deadline to start", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  t.mock.method(performance, "now", () => Date.now());
+  const f = fixture(t, { streamEdits: false, turnPresenceSec: 1 });
+  const start = gate();
+  const queued = gate();
+  const firstEvent = gate();
+  const finish = gate();
+  f.controls.dispatch = async (input) => {
+    queued.resolve();
+    await start.promise;
+    input.onEvent?.({ type: "delta", text: "working" });
+    firstEvent.resolve();
+    await finish.promise;
+    return done(input);
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await queued.promise;
+    t.mock.timers.tick(1000);
+    assert.equal(f.steers.length, 0);
+    start.resolve();
+    await firstEvent.promise;
+    t.mock.timers.tick(1000);
+    assert.deepEqual(f.steers.map(([id]) => id), [f.dispatches[0].sessionId]);
+  } finally {
+    start.resolve();
+    finish.resolve();
+  }
 });
 
 test("native DM streaming serializes raw markdown and commits the finalized reply without progress footers", async (t) => {
@@ -900,7 +1174,7 @@ test("native DM streaming serializes raw markdown and commits the finalized repl
     start.resolve();
     turn.resolve();
   }
-  await f.medium.stop();
+  await until(() => f.intents.at(-1)?.status === "committed");
   assert.deepEqual(writes().map(({ method }) => method), ["chat.startStream", "chat.appendStream", "chat.stopStream"]);
   const [opened, appended, stopped] = writes().map(({ args }) => args);
   assert.equal(opened.channel, "D123");
@@ -917,6 +1191,79 @@ test("native DM streaming serializes raw markdown and commits the finalized repl
   assert.deepEqual(f.intents[1].target, { channelId: "D123", threadId: threadTs, accountId: "default" });
   assert.deepEqual(f.warnings, []);
 });
+
+test("successive streamed replies use one async-context storage key for HTTP cancellation", async (t) => {
+  const run = t.mock.method(AsyncLocalStorage.prototype, "run");
+  const f = fixture(t, { streamBufferSize: 1 });
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream" || method === "chat.stopStream") return { ok: true, ts: "native-draft" };
+  };
+  await f.start();
+  for (const ts of ["1.0", "2.0"]) {
+    const turn = gate();
+    f.controls.dispatch = async (input) => {
+      input.onEvent?.({ type: "delta", text: "Draft" });
+      await turn.promise;
+      return done(input, "Draft");
+    };
+    try {
+      await f.emit(event(ts));
+      await until(() => f.calls.filter(({ method }) => method === "chat.startStream").length === Number(ts));
+    } finally {
+      turn.resolve();
+    }
+    await until(() => f.intents.filter(({ status }) => status === "committed").length === Number(ts));
+  }
+  const stores = new Set(run.mock.calls.filter(({ arguments: args }) => args[0] instanceof AbortSignal).map((call) => call.this));
+  assert.equal(stores.size, 1, "reply cancellation must not register a new async-hook storage key per turn");
+});
+
+for (const [stalled, reconnect] of [["chat.stopStream", true], ["chat.update", false], ["chat.delete", false]] as const) {
+  test(`native recovery cancels stalled ${stalled} at HTTP even with no flush deadline`, async (t) => {
+    const finish = gate();
+    let releaseRequest: (() => void) | undefined;
+    let closed = false;
+    let stopped = false;
+    const api = await slackServer(t, (req, res) => {
+      const method = req.url?.split("/").at(-1);
+      req.resume();
+      res.setHeader("content-type", "application/json");
+      if (method === stalled) {
+        res.once("close", () => { closed = true; });
+        releaseRequest = () => res.end(JSON.stringify({ ok: true, ts: "native-draft" }));
+        return;
+      }
+      res.end(JSON.stringify(method === "auth.test" ? { ok: true, user_id: "UBOT" }
+        : method === "chat.appendStream" ? { ok: false, error: "internal_error" } : { ok: true, ts: "native-draft" }));
+    });
+    const f = fixture(t, { streamBufferSize: 1, replyFlushTimeoutMs: 0 }, false, api);
+    f.controls.dispatch = async (input) => {
+      input.onEvent?.({ type: "delta", text: "Draft" });
+      await finish.promise;
+      return done(input, stalled === "chat.delete" ? "NO_REPLY" : "Final");
+    };
+    let shutdown: Promise<void> | undefined;
+    await f.start();
+    try {
+      await f.emit();
+      await until(() => f.calls.some(({ method }) => method === "chat.startStream"));
+      f.dispatches[0].onEvent?.({ type: "delta", text: " continued" });
+      await until(() => f.warnings.length > 0);
+      finish.resolve();
+      await until(() => releaseRequest);
+      shutdown = (reconnect ? f.reload({ botToken: "xoxb-reconnect" }) : f.medium.stop()).then(() => { stopped = true; });
+      await until(() => stopped && closed);
+      assert.equal(f.calls.filter(({ method }) => method === stalled).length, 1);
+      assert.ok(!f.calls.some(({ method }) => method === "chat.postMessage"));
+      if (stalled === "chat.stopStream") assert.ok(!f.calls.some(({ method }) => method === "chat.update"));
+      assert.equal(f.intents.at(-1)?.status, "unknown");
+    } finally {
+      finish.resolve();
+      releaseRequest?.();
+      await shutdown;
+    }
+  });
+}
 
 for (const [stage, code] of [
   ["start", "thread_not_found"], ["start", "account_inactive"], ["start", "message_limit_exceeded"],
@@ -949,7 +1296,7 @@ for (const [stage, code] of [
     } finally {
       turn.resolve();
     }
-    await f.medium.stop();
+    await until(() => f.intents.at(-1)?.status === "committed");
     const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
     assert.deepEqual(writes.map(({ method }) => method), ["chat.startStream", ...(stage === "stop" ? ["chat.stopStream", "chat.delete"] : []), "chat.postMessage"]);
     assert.equal(writes.at(-1)?.args.text, "*Draft streamed reply* and final tail");
@@ -980,10 +1327,52 @@ test("a native stop with a lost acknowledgement never reposts an already visible
   } finally {
     turn.resolve();
   }
-  await f.medium.stop();
+  await until(() => f.intents.at(-1)?.status === "unknown");
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), ["chat.startStream", "chat.stopStream"]);
   assert.deepEqual(f.intents.map(({ status, platformReceipt }) => [status, platformReceipt?.messageId]), [["in_flight", undefined], ["unknown", "visible-reply"]]);
   assert.deepEqual(f.warnings, ["Slack streaming reply write failed"]);
+});
+
+test("a failed native append finalizes the known stream and updates it with the complete reply", async (t) => {
+  const f = fixture(t, { streamBufferSize: 1, rateLimitMaxWaitMs: 1300, rateLimitMaxAttempts: 2 });
+  const turn = gate();
+  const ts = "native-draft";
+  let edits = 0;
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream") {
+      f.messages.set(ts, "Draft");
+      return { ok: true, ts };
+    }
+    if (method === "chat.appendStream") throw slackPlatformError("internal_error");
+    if (method === "chat.stopStream") return { ok: true, ts };
+    if (method === "chat.update" && ++edits === 1) {
+      throw Object.assign(new Error("rate limit"), { code: ErrorCode.RateLimitedError, retryAfter: 1 });
+    }
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Draft" });
+    await turn.promise;
+    return done(input, "Draft followed by the **entire answer**.");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.messages.has(ts));
+    f.dispatches[0].onEvent?.({ type: "delta", text: " followed by" });
+    await until(() => f.warnings.length > 0);
+  } finally {
+    turn.resolve();
+  }
+  await until(() => f.intents.at(-1)?.status === "committed");
+  const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
+  assert.deepEqual(writes.map(({ method }) => method), ["chat.startStream", "chat.appendStream", "chat.stopStream", "chat.update", "chat.update"]);
+  assert.equal(writes[2].args.chunks, undefined, "closing a broken stream must not replay the failed append");
+  assert.equal(writes[3].args.ts, ts);
+  assert.deepEqual(writes[4].args, writes[3].args);
+  assert.ok(writes[4].at - writes[3].at >= 1000, "native update retried before Retry-After elapsed");
+  assert.deepEqual([...f.messages], [[ts, "Draft followed by the *entire answer*."]]);
+  assert.equal(f.intents.at(-1)?.status, "committed");
+  assert.equal(f.intents.at(-1)?.platformReceipt?.messageId, ts);
 });
 
 test("terminal NO_REPLY removes the known native draft after an ambiguous append", async (t) => {
@@ -1010,7 +1399,7 @@ test("terminal NO_REPLY removes the known native draft after an ambiguous append
   } finally {
     turn.resolve();
   }
-  await f.medium.stop();
+  await until(() => f.intents.at(-1)?.status === "failed");
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), [
     "chat.startStream", "chat.appendStream", "chat.delete",
   ]);
@@ -1078,7 +1467,7 @@ test("reply creates, edits and extra chunks keep their initial write token and f
     stream.resolve();
     finish.resolve();
   }
-  await f.medium.stop();
+  await until(() => f.messages.size === 2 && f.intents.at(-1)?.status === "committed");
   const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
   assert.deepEqual(writes.map(({ method, token }) => [method, token]), [
     ["chat.postMessage", "xoxp-original"], ["chat.update", "xoxp-original"], ["chat.postMessage", "xoxp-original"],
@@ -1192,6 +1581,44 @@ test("milestones and terminal cards bypass a pending cadence timer without overl
   }
 });
 
+test("Socket Mode startup cannot start a second flush behind an in-flight card edit", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0, subagentCardEditTimeoutMs: 0 });
+  const startSocket = SocketModeClient.prototype.start;
+  const socket = gate();
+  t.mock.method(SocketModeClient.prototype, "start", async function (this: SocketModeClient) {
+    await startSocket.call(this);
+    await socket.promise;
+  });
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const updates = () => f.calls.filter(({ method }) => method === "chat.update");
+  const routine = gate();
+  f.controls.slack = async (method, args) => {
+    if (method === "chat.update" && String(args.text).includes("running")) await routine.promise;
+  };
+  const start = f.start();
+  try {
+    await until(() => f.connects === 1);
+    await publish({ type: "spawned", child });
+    const ts = f.cardIds.get(child.runId)!;
+    const edit = publish({ ...childProgress(child), statusText: "[step] Checking" });
+    await until(() => updates().length === 1);
+    const terminal = publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+    socket.resolve();
+    await start;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(updates().length, 1, "resume cannot replace a live flush lock");
+    routine.resolve();
+    await Promise.all([edit, terminal]);
+    await until(() => f.messages.get(ts)?.includes("Found it"));
+    assert.equal(updates().length, 2);
+  } finally {
+    socket.resolve();
+    routine.resolve();
+    await start;
+  }
+});
+
 test("scheduled edits record update receipts, report failures, and are cancelled on shutdown", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
   const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: "125" });
@@ -1202,7 +1629,7 @@ test("scheduled edits record update receipts, report failures, and are cancelled
   const updates = () => f.calls.filter(({ method }) => method === "chat.update");
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
   f.controls.slack = async (method) => {
-    if (method === "chat.update" && updates().length === 1) throw slackPlatformError("cant_update_message");
+    if (method === "chat.update" && updates().length === 1) throw slackPlatformError("internal_error");
   };
   await f.start();
   await publish({ type: "spawned", child });
@@ -1216,11 +1643,11 @@ test("scheduled edits record update receipts, report failures, and are cancelled
   assert.equal(warn.mock.calls.length, 1);
   assert.equal(warn.mock.calls[0].arguments[1]?.runId, child.runId);
   assert.equal(warn.mock.calls[0].arguments[1]?.messageId, messageId);
-  assert.equal(warn.mock.calls[0].arguments[1]?.slackError, "cant_update_message");
+  assert.equal(warn.mock.calls[0].arguments[1]?.slackError, "internal_error");
   await publish({ ...progress, statusText: "[verify] Recovered" });
   const edits = f.intents.filter(({ platformReceipt }) => platformReceipt?.action === "update");
   assert.deepEqual(edits.map(({ status, platformReceipt }) => [status, platformReceipt?.messageId, platformReceipt?.error]), [
-    ["in_flight", messageId, undefined], ["failed", messageId, "cant_update_message"],
+    ["in_flight", messageId, undefined], ["unknown", messageId, "internal_error"],
     ["in_flight", messageId, undefined], ["committed", messageId, undefined],
   ]);
   assert.equal(edits[0].operationId, edits[1].operationId);
@@ -1318,7 +1745,34 @@ test("returning from dispatch does not release a child card before the final par
   }
 });
 
-test("stopping drops a child post waiting on its parent but drains an accepted terminal edit", async (t) => {
+test("a failed final parent post releases waiting child cards without waiting out the delay", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardDelayMs: 60_000 });
+  const turn = gate();
+  f.controls.dispatch = async (input) => {
+    await turn.promise;
+    return done(input, "Parent answer");
+  };
+  f.controls.slack = async (method, args) => {
+    if (method === "chat.postMessage" && args.text === "Parent answer") throw slackPlatformError("no_text");
+  };
+  await f.start();
+  try {
+    await f.emit(event("1.0"));
+    await until(() => f.running.size);
+    const child = { ...researchChild(), parentSessionId: f.dispatches[0].sessionId };
+    const card = Promise.all([...f.childListeners].map((listener) => listener({ type: "spawned", child })));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 0);
+    turn.resolve();
+    await until(() => f.cardIds.has(child.runId));
+    await card;
+    assert.deepEqual([...f.messages.values()].map((text) => text.split("\n")[0]), ["Research — running"]);
+  } finally {
+    turn.resolve();
+  }
+});
+
+test("stopping drops a child post waiting on its parent but drains a known card's terminal render", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
   const f = fixture(t, { subagentCards: true, subagentCardDelayMs: 60_000 });
   const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
@@ -1328,7 +1782,10 @@ test("stopping drops a child post waiting on its parent but drains an accepted t
   const child = researchChild();
   f.controls.dispatch = async (input) => { await parent.promise; return done(input); };
   f.controls.slack = async (method, args) => {
-    if (method === "chat.update" && String(args.text).includes("running")) await edit.promise;
+    if (method === "chat.update" && String(args.text).includes("running")) {
+      await edit.promise;
+      return { ok: true, ts: args.ts }; // Ignore the late receipt from the aborted request.
+    }
   };
   let stopped = false;
   let dropped = false;
@@ -1355,7 +1812,9 @@ test("stopping drops a child post waiting on its parent but drains an accepted t
     await Promise.all([stop, waiting, milestone, terminal]);
     const ts = f.cardIds.get(child.runId);
     assert.match(f.messages.get(ts!) ?? "", /— completed/);
-    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+    assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => String(args.text).split("\n")[0]), [
+      "Research — running", "Research — completed",
+    ]);
   } finally {
     parent.resolve();
     edit.resolve();
@@ -1375,6 +1834,7 @@ test("zero cadence updates the same task card immediately without exposing raw t
     label: child.label, statusText: `Running ${toolName}` });
   assert.match([...f.messages.values()][0], /Working with tools \(0s\)/);
   await publish({ type: "ended", child: { ...child, status: "completed", endedAt: Date.now(), resultText: "Found it" } });
+  await until(() => [...f.messages.values()][0].includes("Found it"));
   const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
   assert.deepEqual(writes.map(({ method }) => method), ["chat.postMessage", "chat.update", "chat.update"]);
   const cardTs = f.cardIds.get(child.runId);
@@ -1393,31 +1853,90 @@ test("zero cadence updates the same task card immediately without exposing raw t
   assert.equal(f.childListeners.size, 0);
 });
 
-test("subagent lifecycle does not recreate a card Slack may have accepted", async (t) => {
+test("an unresolved card tombstone survives account rotations without blocking that run ID in another account", async (t) => {
   const f = fixture(t, { subagentCards: true });
   const child = researchChild();
+  const response = gate();
   f.controls.slack = async (method, args) => {
     if (method !== "chat.postMessage" || f.messages.size) return;
     f.messages.set("accepted-before-disconnect", String(args.text));
-    throw new Error("connection lost after Slack accepted the card");
+    await response.promise;
+    return { ok: true, ts: "accepted-before-disconnect" };
   };
   await f.start();
   const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
-  await publish({ type: "spawned", child });
-  await publish({ type: "progress", runId: child.runId, childSessionId: "child", parentSessionId: "parent", label: child.label, statusText: "Looking" });
-  await publish({ type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } });
-  // The event/API boundary can prove deduplication, but not that the card payload was released.
-  const presenter: { cards: ReadonlyMap<string, unknown> } = Reflect.get(f.medium, "cards");
-  const retained = presenter.cards.get(child.runId);
-  assert.ok(retained == null || typeof retained !== "object", "the uncertain run must not retain a card payload");
-  await f.medium.stop();
+  const spawned = publish({ type: "spawned", child });
+  try {
+    await until(() => f.messages.size > 0);
+    await f.reload({ accountId: "replacement", botToken: "xoxb-other" });
+    await spawned;
+    await publish({ type: "spawned", child: { ...child, accountId: "replacement" } });
+    await f.reload({ botToken: "xoxb-reconnect" });
+    await publish({ type: "spawned", child });
+    await f.reload({ accountId: "replacement", botToken: "xoxb-other" });
+    await publish({ type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method, token }) => [method, token]), [
+      ["chat.postMessage", "xoxb-fixture"], ["chat.postMessage", "xoxb-other"],
+    ]);
+    assert.equal(f.messages.size, 2);
+    assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "unknown", "in_flight", "committed"]);
+    // No public Slack action exposes retained in-memory tombstones.
+    const presenter: { cards: ReadonlyMap<string, unknown>; closedCards: ReadonlyMap<string, unknown> } = Reflect.get(f.medium, "cards");
+    assert.equal(presenter.cards.size, 0, "uncertain creates do not retain a live card payload");
+    assert.equal(presenter.closedCards.size, 1);
+    await f.medium.stop();
+    assert.equal(presenter.closedCards.size, 0, "an ended tombstone is retired on full stop");
+  } finally {
+    response.resolve();
+  }
+});
+
+test("same-account reconnect renders the latest lifecycle state, including children spawned during the pause", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardDelayMs: 0 });
+  const turn = gate();
+  const authenticating = gate();
+  const authenticate = gate();
+  f.controls.dispatch = async (input) => {
+    await turn.promise;
+    return done(input);
+  };
+  const draining = { ...researchChild(), runId: "child-during-drain" };
+  const reconnecting = { ...researchChild(), runId: "child-during-auth" };
+  const spawnedWhilePaused = { ...researchChild(), runId: "child-spawned-while-paused" };
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const end = (child: ChildRunInfo) => publish({ type: "ended", child: { ...child, status: "completed", resultText: child.runId } });
   await f.start();
-  await publish({ type: "spawned", child });
-  await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Replayed terminal" } });
-  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), ["chat.postMessage"]);
-  assert.equal(f.messages.size, 1);
-  assert.match([...f.messages.values()][0], /^Research — running\nWorking \(\d+s\)$/);
-  assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "unknown"]);
+  await f.emit();
+  await until(() => f.running.size > 0);
+  for (const child of [draining, reconnecting]) await publish({ type: "spawned", child });
+  f.controls.slack = async (method) => {
+    if (method !== "auth.test") return;
+    authenticating.resolve();
+    await authenticate.promise;
+  };
+  const reload = f.reload({ botToken: "xoxb-reconnect" });
+  try {
+    await until(() => f.disconnects > 0);
+    await end(draining);
+    await publish({ type: "spawned", child: spawnedWhilePaused });
+    turn.resolve();
+    await authenticating.promise;
+    await end(reconnecting);
+    await publish({ ...childProgress(spawnedWhilePaused), statusText: "[check] Finished checks" });
+    await end(spawnedWhilePaused);
+    assert.equal(f.calls.filter(({ method }) => method.startsWith("chat.")).length, 2, "no card writes while paused");
+  } finally {
+    turn.resolve();
+    authenticate.resolve();
+    await reload;
+  }
+  await until(() => [draining, reconnecting, spawnedWhilePaused].every((child) => f.messages.get(f.cardIds.get(child.runId)!)?.includes(child.runId)));
+  const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
+  assert.equal(writes.length, 5);
+  assert.equal(writes.filter(({ method }) => method === "chat.postMessage").length, 3);
+  assert.match(f.messages.get(f.cardIds.get(spawnedWhilePaused.runId)!) ?? "", /— completed\n\[check\] Finished checks/);
+  assert.equal(f.childListeners.size, 1, "reconnect must not register a second listener");
 });
 
 test("subagent cards keep their creating Slack client across same-account token reloads", async (t) => {
@@ -1432,6 +1951,7 @@ test("subagent cards keep their creating Slack client across same-account token 
   await publish({ ...childProgress(child), statusText: "[search] Looking" });
   await f.reload({ userToken: "xoxp-final", botToken: "xoxb-reconnect" });
   await publish({ type: "ended", child: { ...child, cardMessageId: ts, status: "completed", endedAt: 2, resultText: "Found it" } });
+  await until(() => f.messages.get(ts)?.includes("Found it"));
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method, token, args }) => [method, token, args.ts]), [
     ["chat.postMessage", "xoxp-original", undefined], ["chat.update", "xoxp-original", ts], ["chat.update", "xoxp-original", ts],
   ]);
@@ -1482,14 +2002,41 @@ test("terminal updates recover on the original timestamp after a rejected or unc
     const ts = f.cardIds.get(child.runId);
     assert.ok(ts);
     await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+    const edits = () => f.intents.filter((intent) => intent.runId === runId && intent.platformReceipt?.action === "update");
+    await until(() => edits().at(-1)?.status === "committed");
     const updates = f.calls.filter(({ method, args }) => method === "chat.update" && args.ts === ts);
     assert.equal(updates.length, 2, "terminal edit must be retried on the original timestamp");
-    assert.equal(updates[0].args.text, updates[1].args.text);
+    assert.deepEqual(updates[0].args, updates[1].args);
     assert.match(messages.get(ts) ?? "", /— completed[\s\S]*Found it/);
-    const receipts = f.intents.filter((intent) => intent.runId === runId && intent.platformReceipt?.action === "update");
+    const receipts = edits();
     assert.deepEqual(receipts.map(({ status }) => status), ["in_flight", receipt, "in_flight", "committed"]);
+    assert.equal(new Set(receipts.map(({ operationId }) => operationId)).size, 1);
   }
   assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 2, "only the original cards were posted");
+});
+
+test("terminal card retry limits honor 0 and permanent Slack rejection", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardTerminalMaxAttempts: 2 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  for (const [runId, maxAttempts, expectedAttempts] of [["bounded", 2, 2], ["unlimited", 0, 3], ["permanent", 6, 1]] as const) {
+    await f.reload({ subagentCardTerminalMaxAttempts: maxAttempts });
+    const child = { ...researchChild(), runId };
+    await publish({ type: "spawned", child });
+    const ts = f.cardIds.get(runId)!;
+    let attempts = 0;
+    const warnings = f.warnings.length;
+    f.controls.slack = async (method, args) => {
+      if (method !== "chat.update" || args.ts !== ts) return;
+      attempts++;
+      if (runId === "permanent") throw slackPlatformError("message_not_found");
+      if (attempts < 3) throw slackPlatformError("internal_error");
+    };
+    await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Finished" } });
+    await until(() => runId === "unlimited" ? f.messages.get(ts)?.includes("— completed") : f.warnings.length > warnings);
+    assert.equal(attempts, expectedAttempts);
+  }
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 3, "a lost card is not recreated");
 });
 
 test("adapter shutdown aborts terminal edit backoff without another write", async (t) => {
@@ -1505,7 +2052,7 @@ test("adapter shutdown aborts terminal edit backoff without another write", asyn
   let settled = false;
   const terminal = publish({ type: "ended", child: { ...child, status: "completed" } }).then(() => { settled = true; });
   await until(() => f.intents.some(({ status }) => status === "failed"));
-  assert.equal(settled, false, "the terminal state remains pending during Retry-After");
+  assert.equal(settled, true, "the lifecycle listener must not await Retry-After");
   let stopped = false;
   const stop = f.medium.stop().then(() => { stopped = true; });
   await until(() => stopped);
@@ -1515,7 +2062,7 @@ test("adapter shutdown aborts terminal edit backoff without another write", asyn
 });
 
 test("credential reconnect drains short terminal retries and resumes interrupted edits on the original card", async (t) => {
-  const f = fixture(t, { subagentCards: true });
+  const f = fixture(t, { subagentCards: true, subagentCardTerminalMaxAttempts: 2 });
   const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
   await f.start();
   const quick = researchChild();
@@ -1531,7 +2078,7 @@ test("credential reconnect drains short terminal retries and resumes interrupted
     const first = !attempts.some(([messageId]) => messageId === ts);
     attempts.push([ts, f.connects]);
     if (first) throw Object.assign(new Error("rate limit"), {
-      code: ErrorCode.RateLimitedError, retryAfter: ts === quickTs ? 0 : 30,
+      code: ErrorCode.RateLimitedError, retryAfter: ts === quickTs ? 0 : 1.1,
     });
   };
   const terminal = Promise.all([quick, slow].map((child) => publish({
@@ -1540,12 +2087,85 @@ test("credential reconnect drains short terminal retries and resumes interrupted
   await until(() => f.intents.filter(({ status }) => status === "failed").length === 2);
   await f.reload({ botToken: "xoxb-reconnect" });
   await terminal;
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await until(() => f.messages.get(slowTs)?.includes("Found it"));
 
   assert.deepEqual(attempts, [[quickTs, 1], [slowTs, 1], [quickTs, 1], [slowTs, 2]]);
+  const slowCalls = f.calls.filter(({ method, args }) => method === "chat.update" && args.ts === slowTs);
+  assert.ok(slowCalls[1].at - slowCalls[0].at >= 1100, "reconnect cannot bypass the original Retry-After");
   assert.match(f.messages.get(quickTs) ?? "", /— completed[\s\S]*Found it/);
   assert.match(f.messages.get(slowTs) ?? "", /— completed[\s\S]*Found it/);
+  const slowReceipts = f.intents.filter(({ runId, platformReceipt }) => runId === slow.runId && platformReceipt?.action === "update");
+  assert.equal(slowReceipts.filter(({ status }) => status === "in_flight").length, 2);
+  assert.equal(new Set(slowReceipts.map(({ operationId }) => operationId)).size, 1, "resume continues the same terminal intent");
   assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 2);
+});
+
+test("terminal card edit timeouts retry with fresh HTTP deadlines on the same message", async (t) => {
+  const ts = "card-ts";
+  const messages: string[] = [];
+  let attempts = 0;
+  let closed = 0;
+  const api = await slackServer(t, async (req, res) => {
+    const method = req.url?.split("/").at(-1);
+    const args = new URLSearchParams(await readStreamText(req));
+    res.setHeader("content-type", "application/json");
+    if (method === "auth.test") {
+      res.end(JSON.stringify({ ok: true, user_id: "UBOT" }));
+      return;
+    }
+    if (method === "chat.update") {
+      assert.equal(args.get("ts"), ts);
+      if (++attempts < 3) {
+        res.once("close", () => { closed++; });
+        return;
+      }
+    }
+    messages.push(args.get("text") ?? "");
+    res.end(JSON.stringify({ ok: true, ts }));
+  });
+  const f = fixture(t, { subagentCards: true, subagentCardEditTimeoutMs: 75, subagentCardTerminalMaxAttempts: 3 }, false, api);
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  await publish({ type: "spawned", child });
+  await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+  await until(() => f.intents.at(-1)?.platformReceipt?.action === "update" && f.intents.at(-1)?.status === "committed");
+  assert.equal(closed, 2);
+  assert.equal(attempts, 3);
+  assert.equal(messages.length, 2);
+  assert.match(messages[1], /— completed[\s\S]*Found it/);
+  const edits = f.intents.filter(({ platformReceipt }) => platformReceipt?.action === "update");
+  assert.deepEqual(edits.map(({ status }) => status), ["in_flight", "unknown", "in_flight", "unknown", "in_flight", "committed"]);
+  assert.equal(new Set(edits.map(({ operationId }) => operationId)).size, 1);
+});
+
+test("a lifecycle interruption preserves the last terminal edit attempt for restart", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardEditTimeoutMs: 0, subagentCardTerminalMaxAttempts: 1 });
+  const child = researchChild();
+  const stalled = gate();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  let attempts = 0;
+  f.controls.slack = async (method) => {
+    if (method === "chat.update" && ++attempts === 1) {
+      await stalled.promise;
+      return { ok: true }; // A late acknowledgement must not settle the interrupted attempt.
+    }
+  };
+  await f.start();
+  await publish({ type: "spawned", child });
+  const ts = f.cardIds.get(child.runId)!;
+  try {
+    await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+    await until(() => attempts === 1);
+    await f.medium.stop();
+    assert.equal(f.intents.at(-1)?.status, "unknown");
+    await f.start();
+    await until(() => f.messages.get(ts)?.includes("Found it"));
+    assert.deepEqual(f.calls.filter(({ method }) => method === "chat.update").map(({ args }) => args.ts), [ts, ts]);
+    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+  } finally {
+    stalled.resolve();
+  }
 });
 
 test("live card policy reschedules pending edits and cancels them when disabled", async (t) => {
@@ -1576,6 +2196,7 @@ test("live card policy reschedules pending edits and cancels them when disabled"
   assert.equal(updates().length, 1, "re-enabling cards must not revive a cancelled edit");
   await f.reload({ subagentCards: false });
   await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Found it" } });
+  await until(() => f.messages.get(f.cardIds.get(child.runId)!)?.includes("Found it"));
   assert.equal(updates().length, 2, "disabling routine cards must not strand a visible card in running");
   assert.match(f.messages.get(f.cardIds.get(child.runId)!) ?? "", /— completed/);
 });
@@ -1600,6 +2221,7 @@ test("disabling cards cancels an unstarted milestone behind an in-flight edit", 
     await Promise.all([first, queued]);
     assert.equal(updates().length, 1, "the queued milestone must not reach Slack");
     await publish({ type: "ended", child: { ...child, status: "completed", resultText: "Done" } });
+    await until(() => f.messages.get(f.cardIds.get(child.runId)!)?.includes("Done"));
     assert.equal(updates().length, 2, "finalizing an existing card still runs");
     const finalText = f.messages.get(f.cardIds.get(child.runId)!) ?? "";
     assert.doesNotMatch(finalText, /\[verify\] Verified/, "the cancelled milestone text must not leak onto the terminal card");
@@ -1609,28 +2231,112 @@ test("disabling cards cancels an unstarted milestone behind an in-flight edit", 
   }
 });
 
-test("stop does not hang on a stalled non-terminal progress edit ahead of a terminal update", async (t) => {
+test("an unconfirmed progress edit cannot overwrite a terminal card after confirmed deletion", { timeout: 5_000 }, async (t) => {
+  const draftTs = "1725550001.000001";
+  const terminalTs = "1725550001.000002";
+  const messages = new Map<string, string>();
+  const deletion = gate();
+  let applyLateProgress: (() => void) | undefined;
+  let routineClosed = false;
+  let deleting = false;
+  const api = await slackServer(t, async (request, response) => {
+    response.setHeader("content-type", "application/json");
+    if (request.url === "/api/auth.test") {
+      response.end(JSON.stringify({ ok: true, user_id: "UBOT" }));
+      return;
+    }
+    const args = new URLSearchParams(await readStreamText(request));
+    const text = args.get("text") ?? "";
+    if (request.url === "/api/chat.postMessage") {
+      const ts = text.includes("— running") ? draftTs : terminalTs;
+      messages.set(ts, text);
+      response.end(JSON.stringify({ ok: true, ts }));
+      return;
+    }
+    const ts = args.get("ts") ?? "";
+    if (!messages.has(ts)) {
+      response.end(JSON.stringify({ ok: false, error: "message_not_found" }));
+      return;
+    }
+    if (request.url === "/api/chat.delete") {
+      deleting = true;
+      await deletion.promise;
+      messages.delete(ts);
+    } else if (text.includes("— running")) {
+      applyLateProgress = () => { if (messages.has(ts)) messages.set(ts, text); };
+      response.once("close", () => { routineClosed = true; });
+      return;
+    } else {
+      messages.set(ts, text);
+    }
+    response.end(JSON.stringify({ ok: true, ts }));
+  });
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0, subagentCardEditTimeoutMs: 100 }, false, api);
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  await publish({ type: "spawned", child });
+  assert.equal(f.cardIds.get(child.runId), draftTs);
+  try {
+    const routine = publish({ ...childProgress(child), toolName: "read", durationMs: 1 });
+    await until(() => applyLateProgress);
+    await publish({ type: "ended", child: { ...child, cardMessageId: draftTs, status: "completed", resultText: "Found it" } });
+    await until(() => routineClosed && (deleting || messages.get(draftTs)?.includes("— completed")));
+    assert.ok(deleting, "the terminal render must delete the timestamp targeted by the late progress edit");
+    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1, "wait for deletion acknowledgement");
+    assert.equal(f.cardIds.get(child.runId), draftTs);
+    deletion.resolve();
+    await routine;
+    assert.equal(f.cardIds.get(child.runId), terminalTs);
+    applyLateProgress!();
+    assert.deepEqual([...messages.keys()], [terminalTs]);
+    assert.match(messages.get(terminalTs) ?? "", /— completed[\s\S]*Found it/);
+  } finally {
+    deletion.resolve();
+  }
+});
+
+test("stop cancels stalled card writes and restart replaces the progress card when Slack confirms it is gone", async (t) => {
   const f = fixture(t, { subagentCards: true });
   const child = researchChild();
   const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
   const updates = () => f.calls.filter(({ method }) => method === "chat.update");
   const stalled = gate();
+  let deletes = 0;
   await f.start();
   await publish({ type: "spawned", child });
-  f.controls.slack = async (method) => {
-    if (method === "chat.update" && updates().length === 1) await stalled.promise;
+  const draftTs = f.cardIds.get(child.runId)!;
+  f.controls.slack = async (method, args) => {
+    if (method === "chat.update" && updates().length === 1) {
+      await stalled.promise;
+      return { ok: true };
+    }
+    if (method === "chat.delete") {
+      assert.equal(args.ts, draftTs);
+      if (++deletes === 1) {
+        assert.ok(f.messages.delete(draftTs));
+        await stalled.promise; // Slack applied deletion, but hasn't acknowledged it.
+        return { ok: true };
+      }
+      throw slackPlatformError("message_not_found");
+    }
   };
   void publish({ ...childProgress(child), statusText: "[step] Stalling" });
   try {
     await until(() => updates().length === 1);
-    void publish({ type: "ended", child: { ...child, status: "completed", resultText: "Finished cleanly" } });
-    const started = Date.now();
-    await f.medium.stop();
-    assert.ok(Date.now() - started < 750, "stop must abort the stalled progress edit at the drain deadline instead of hanging");
+    void publish({ type: "ended", child: { ...child, cardMessageId: draftTs, status: "completed", resultText: "Finished cleanly" } });
+    let stopped = false;
+    const stop = f.medium.stop().then(() => { stopped = true; });
+    await until(() => stopped);
+    await stop;
+    assert.equal(deletes, 1);
+    assert.equal(f.cardIds.get(child.runId), draftTs, "no replacement without deletion confirmation");
     stalled.resolve();
     await f.start();
     await until(() => (f.messages.get(f.cardIds.get(child.runId)!) ?? "").includes("— completed"));
-    assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1, "must resume on original card without reposting");
+    assert.equal(deletes, 2);
+    assert.notEqual(f.cardIds.get(child.runId), draftTs);
+    assert.equal(updates().length, 1, "the retired timestamp never gets a terminal edit");
   } finally {
     stalled.resolve();
   }
@@ -1650,6 +2356,7 @@ test("Slack invalid_blocks falls back from task_card to section for the rest of 
   const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
   await publish({ type: "spawned", child });
   await publish({ type: "ended", child: { ...child, status: "completed", endedAt: 2, resultText: "Found it" } });
+  await until(() => f.messages.get(f.cardIds.get(child.runId)!)?.includes("Found it"));
 
   assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method, args }) => [method, blockType(args)]), [
     ["chat.postMessage", "task_card"], ["chat.postMessage", "section"], ["chat.update", "section"],
@@ -1784,7 +2491,7 @@ test("adapter shutdown ends a ReplyWriter's unlimited zero-delay 429 retries", a
     await until(() => f.disconnects === 1);
     release.resolve();
     await stopped;
-    assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed"]);
+    assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "unknown"], "the aborted retry had no Slack receipt");
   } finally {
     release.resolve();
   }

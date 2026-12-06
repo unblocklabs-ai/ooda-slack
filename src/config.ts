@@ -47,11 +47,14 @@ export interface SlackConfig {
   nativeStreaming: boolean;
   streamBufferSize: number;
   streamThrottleMs: number;
+  replyFlushTimeoutMs: number;
   progressCards: boolean;
   subagentCards: boolean;
   subagentCardStyle: "task_card" | "section";
   subagentCardDelayMs: number;
   subagentCardUpdateIntervalMs: number;
+  subagentCardEditTimeoutMs: number;
+  subagentCardTerminalMaxAttempts: number;
   taskCardTitleMaxChars: number;
   taskCardOutputMaxChars: number;
   taskCardBodyMaxChars: number;
@@ -150,11 +153,14 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     nativeStreaming: boolean(raw.nativeStreaming) ?? true,
     streamBufferSize: number("streamBufferSize", 20),
     streamThrottleMs: timer("streamThrottleMs", 1000),
+    replyFlushTimeoutMs: timer("replyFlushTimeoutMs", 10_000),
     progressCards: boolean(raw.progressCards) ?? false,
     subagentCards: boolean(raw.subagentCards) ?? false,
     subagentCardStyle: choice(raw.subagentCardStyle, ["task_card", "section"]) ?? "task_card",
     subagentCardDelayMs: timer("subagentCardDelayMs", 2500),
     subagentCardUpdateIntervalMs: timer("subagentCardUpdateIntervalMs", 20_000),
+    subagentCardEditTimeoutMs: timer("subagentCardEditTimeoutMs", 10_000),
+    subagentCardTerminalMaxAttempts: number("subagentCardTerminalMaxAttempts", 6),
     taskCardTitleMaxChars: number("taskCardTitleMaxChars", 180),
     taskCardOutputMaxChars: number("taskCardOutputMaxChars", 320),
     taskCardBodyMaxChars: number("taskCardBodyMaxChars", 2800),

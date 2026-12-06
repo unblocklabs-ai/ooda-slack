@@ -93,8 +93,8 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
         case "send": {
           const body = blocks();
           const text = textOrBlocks(get("text"), body);
-          const target = adapter.replyTarget(route.target(), ctx, route.explicitThread);
-          const posts = await adapter.send({ ...target, channelId: route.rawAddress ?? target.channelId }, text, body, ctx);
+          const posts = await adapter.withReplyTarget(route.target(), ctx, route.explicitThread, (target, confirm) =>
+            adapter.send({ ...target, channelId: route.rawAddress ?? target.channelId }, text, body, ctx, confirm));
           return jsonResult({ ...posts[0], messageIds: posts.map((post) => post.ts) });
         }
         case "read": {
@@ -127,15 +127,18 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
           return jsonResult({ localPath, name, mimeType });
         }
         case "upload-file": {
-          const target = adapter.replyTarget(route.target(), ctx, route.explicitThread);
           const file = path.resolve(ctx.workspace, expandHome(required(get("path"), "path")));
-          const upload = {
-            file, filename: get("name") ?? path.basename(file), channel_id: target.channelId,
-            initial_comment: get("text"),
-          };
-          return apiResult(await adapter.write(ctx, target, "upload", () => web.files.uploadV2(
-            target.threadId ? { ...upload, thread_ts: target.threadId } : upload,
-          )));
+          return adapter.withReplyTarget(route.target(), ctx, route.explicitThread, async (target, confirm) => {
+            const upload = {
+              file, filename: get("name") ?? path.basename(file), channel_id: target.channelId,
+              initial_comment: get("text"),
+            };
+            const response = await adapter.write(ctx, target, "upload", () => web.files.uploadV2(
+              target.threadId ? { ...upload, thread_ts: target.threadId } : upload,
+            ));
+            confirm?.();
+            return apiResult(response);
+          });
         }
         case "edit": {
           const body = blocks();
@@ -182,8 +185,8 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
       const blocks = [plainSection(heading), ...(body ? [plainSection(body)] : [])];
       const text = boundedText([heading, body].filter(Boolean).join("\n"), MAX_TEXT);
       if (action === "create") {
-        const replyTarget = adapter.replyTarget(target, ctx, route.explicitThread);
-        const [post] = await adapter.send(replyTarget, text, blocks, ctx);
+        const [post] = await adapter.withReplyTarget(target, ctx, route.explicitThread, (replyTarget, confirm) =>
+          adapter.send(replyTarget, text, blocks, ctx, confirm));
         return apiResult(post);
       }
       return apiResult(await adapter.update(target, required(optionalString(params, "ts"), "ts"), text, blocks, ctx));

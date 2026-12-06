@@ -1,3 +1,4 @@
+import { unlink } from "node:fs/promises";
 import { SocketModeClient } from "@slack/socket-mode";
 import { WebClient, type WebAPICallResult } from "@slack/web-api";
 import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
@@ -11,9 +12,9 @@ import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
 import { formatSlackText } from "./mrkdwn.js";
-import { parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting } from "./outbound.js";
+import { isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting } from "./outbound.js";
 import { SlackReply } from "./reply.js";
-import { ReplyWriter, type SlackWriteClients } from "./writer.js";
+import { ReplyWriter, type ReplyTargetClaim, type SlackWriteClients } from "./writer.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
@@ -49,6 +50,7 @@ type SlackTranscripts = OodaHostContext["transcripts"] & {
 };
 type SocketEnvelope = { ack: () => Promise<void>; event: SlackInboundEvent; retry_num?: number };
 type ResolvedDelivery = { destination: MediumDeliveryTarget; evictDm?: () => void };
+type ReplySource = { sessionId: string; principal: Principal };
 
 export class SlackAdapter implements OodaMedium {
   readonly id = "slack";
@@ -65,12 +67,14 @@ export class SlackAdapter implements OodaMedium {
   private dmChannels = new Map<string, Promise<string>>();
   private shutdown = new AbortController();
   private terminalCards = new AbortController();
-  private readonly enriching = new Map<string, { users: number; result?: ReturnType<SlackAdapter["enrich"]> }>();
+  private readonly enriching = new Map<string, {
+    users: number; result?: ReturnType<SlackAdapter["enrich"]>; receipt?: "accepted" | "duplicate";
+  }>();
   private readonly lifecycle = new SerialByKey();
   private readonly ingress = new SerialByKey();
   private readonly turns = new SerialByKey();
   private readonly cards: ChildCardPresenter;
-  private readonly firstReplies = new Map<string, { messageId: string; used: boolean }>();
+  private readonly firstReplies = new Map<string, { messageId: string; status: "unused" | "sending" | "reserved" | "used" }>();
   private readonly visibleReplies = new Map<string, (target: MediumDeliveryTarget) => void>();
   readonly directory: SlackDirectory = createSlackDirectory(() => ({
     token: this.cfg.userToken ?? this.cfg.botToken, shutdown: this.shutdown.signal,
@@ -97,7 +101,7 @@ export class SlackAdapter implements OodaMedium {
     return this.lifecycle.run(this.id, () => this.disconnect());
   }
 
-  private async connect(): Promise<void> {
+  private async connect(keepCardsOnFailure = false): Promise<void> {
     if (this.socket) return;
     if (!this.cfg.appToken || !this.cfg.botToken) throw new Error("Slack appToken and botToken are required");
     const auth = await this.web.auth.test();
@@ -111,13 +115,13 @@ export class SlackAdapter implements OodaMedium {
     this.socket = socket;
     socket.on("message", this.onSocketEvent);
     socket.on("app_mention", this.onSocketEvent);
-    this.unsubscribeChildren = this.host.children.onEvent((event) => this.cards.onEvent(event));
+    this.unsubscribeChildren ??= this.host.children.onEvent((event) => this.cards.onEvent(event));
     try {
       this.recoverIngress(this.cfg);
       await socket.start();
       this.cards.resume();
     } catch (error) {
-      await this.disconnect().catch(() => {});
+      await this.disconnect(undefined, keepCardsOnFailure).catch(() => {});
       throw error;
     }
   }
@@ -140,12 +144,9 @@ export class SlackAdapter implements OodaMedium {
     this.bot = undefined;
     socket?.off("message", this.onSocketEvent);
     socket?.off("app_mention", this.onSocketEvent);
-    this.unsubscribeChildren?.();
-    this.unsubscribeChildren = undefined;
-
     const reason = new Error(abortReason);
     this.shutdown.abort(reason);
-    const terminal = this.cards.prepareToStop();
+    const terminal = this.cards.prepareToStop(keepCards);
     if (terminal) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, TERMINAL_CARD_DRAIN_MS); });
@@ -153,14 +154,17 @@ export class SlackAdapter implements OodaMedium {
       clearTimeout(timer);
     }
     this.terminalCards.abort(reason);
-    const cardsStopped = this.cards.stop(keepCards);
     this.dmChannels = new Map();
-    if (!socket) return cardsStopped;
     try {
-      await socket.disconnect();
+      await socket?.disconnect();
     } finally {
       while (this.pending.size) await Promise.all(this.pending);
-      await cardsStopped;
+      // Keep receiving lifecycle evidence through reauthentication.
+      if (!keepCards) {
+        this.unsubscribeChildren?.();
+        this.unsubscribeChildren = undefined;
+      }
+      await this.cards.stop(keepCards);
     }
   }
 
@@ -173,7 +177,7 @@ export class SlackAdapter implements OodaMedium {
       if (credentialsChanged && (!next.appToken || !next.botToken)) throw new Error("Slack appToken and botToken are required");
       const reconnect = credentialsChanged && Boolean(this.socket);
       if (previous.subagentCards && !next.subagentCards) this.cards.onConfigReload(false);
-      if (reconnect) await this.disconnect("Slack delivery credentials changed while opening a DM", next.accountId === previous.accountId);
+      if (reconnect) await this.disconnect("Slack delivery credentials changed while opening a DM", true);
       const previousWeb = this.web;
       const previousPostWeb = this.postWeb;
       const previousUserWeb = this.userWeb;
@@ -189,7 +193,7 @@ export class SlackAdapter implements OodaMedium {
       this.trimSenderNames(next.nameCacheMax);
       if (!reconnect) return;
       try {
-        await this.connect();
+        await this.connect(true);
       } catch (error) {
         this.cfg = previous;
         this.web = previousWeb;
@@ -197,7 +201,7 @@ export class SlackAdapter implements OodaMedium {
         this.userWeb = previousUserWeb;
         this.dmChannels = new Map();
         this.senderNames.clear();
-        await this.connect().catch(() => this.host.logger.error("Slack connection could not be restored after config reload"));
+        await this.connect(true).catch(() => this.host.logger.error("Slack connection could not be restored after config reload"));
         throw error;
       }
     });
@@ -277,6 +281,8 @@ export class SlackAdapter implements OodaMedium {
           channelId: principal.channelId, messageId: principal.messageId,
         },
       });
+      if (receipt.accepted) shared.receipt = "accepted";
+      else shared.receipt ??= "duplicate";
       // An ACK transport failure cannot undo a committed turn: retries will now see a duplicate.
       try {
         await ack();
@@ -293,8 +299,21 @@ export class SlackAdapter implements OodaMedium {
       void this.track(work.finally(async () => {
         if (cfg.ackReaction && await added) await this.react("remove", event, cfg.ackReaction);
       }), "Slack turn handling failed");
-    }).finally(() => {
-      if (--shared.users === 0) this.enriching.delete(eventKey);
+    }).finally(async () => {
+      if (--shared.users !== 0) return;
+      this.enriching.delete(eventKey);
+      // Concurrent duplicate envelopes may share the files of an accepted event.
+      if (shared.receipt !== "duplicate") return;
+      const enriched = await shared.result;
+      await Promise.all((enriched?.attachments ?? []).map(async ({ localPath }) => {
+        try {
+          await unlink(localPath);
+        } catch (error) {
+          if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+            this.host.logger.warn("Slack duplicate attachment could not be removed");
+          }
+        }
+      }));
     });
   }
 
@@ -381,14 +400,34 @@ export class SlackAdapter implements OodaMedium {
     return false;
   }
 
-  replyTarget(target: MediumDeliveryTarget, source: { sessionId: string; principal: Principal }, explicitThread?: string): MediumDeliveryTarget {
+  private claimReplyTarget(target: MediumDeliveryTarget, source: ReplySource, explicitThread?: string): ReplyTargetClaim {
     const { principal, sessionId } = source;
     const first = this.firstReplies.get(sessionId);
     if (explicitThread || !first || first.messageId !== principal.messageId || !target.threadId
-      || target.channelId !== principal.channelId || target.threadId !== principal.threadId) return target;
-    if (first.used) return { ...target, threadId: undefined };
-    first.used = true;
-    return target;
+      || target.channelId !== principal.channelId || target.threadId !== principal.threadId) return { target };
+    if (first.status !== "unused") return { target: { ...target, threadId: undefined } };
+    first.status = "sending";
+    return {
+      target,
+      settle: (outcome) => {
+        if (first.status === "sending") {
+          first.status = outcome === "confirmed" ? "used" : outcome === "rejected" ? "unused" : "reserved";
+        }
+      },
+    };
+  }
+
+  async withReplyTarget<T>(target: MediumDeliveryTarget, source: ReplySource, explicitThread: string | undefined,
+    send: (target: MediumDeliveryTarget, confirm?: () => void) => Promise<T>): Promise<T> {
+    const claim = this.claimReplyTarget(target, source, explicitThread);
+    try {
+      const result = await send(claim.target, () => claim.settle?.("confirmed"));
+      claim.settle?.("confirmed");
+      return result;
+    } catch (error) {
+      claim.settle?.(isDefiniteCreateRejection(error) ? "rejected" : "uncertain");
+      throw error;
+    }
   }
 
   private async runReply(request: SlackDispatch, firstReplyOnly: boolean): Promise<void> {
@@ -398,7 +437,7 @@ export class SlackAdapter implements OodaMedium {
     const clients = this.posting();
     const { cfg } = clients;
     const writer = new ReplyWriter(this.host, { ...clients, accountId: cfg.accountId, target: origin }, sessionId,
-      (target) => this.replyTarget(target, request), () => confirmWrite());
+      (target) => this.claimReplyTarget(target, request), () => confirmWrite());
     const reply = new SlackReply(writer, { teamId: this.bot?.teamId, userId: principal.userId }, request.lane);
     const ordering = this.cards.beginParent(sessionId);
     let acceptingEvents = true;
@@ -408,6 +447,7 @@ export class SlackAdapter implements OodaMedium {
       cancelPresence?.();
       if (!cfg.turnPresenceSec || !acceptingEvents) return;
       cancelPresence = startTimer(cfg.turnPresenceSec * 1000, () => {
+        cancelPresence = undefined;
         if (started && this.host.isSessionRunning(sessionId)) {
           void this.host.steerSession(sessionId, PRESENCE_NUDGE).catch(() => this.host.logger.warn("Slack presence nudge failed"));
         }
@@ -421,7 +461,7 @@ export class SlackAdapter implements OodaMedium {
       if (target.accountId === cfg.accountId && target.channelId === origin.channelId
         && (target.threadId ?? null) === (origin.threadId ?? null)) confirmWrite();
     });
-    if (firstReplyOnly && principal.messageId) this.firstReplies.set(sessionId, { messageId: principal.messageId, used: false });
+    if (firstReplyOnly && principal.messageId) this.firstReplies.set(sessionId, { messageId: principal.messageId, status: "unused" });
     const stopPresence = () => {
       acceptingEvents = false;
       cancelPresence?.();
@@ -432,7 +472,10 @@ export class SlackAdapter implements OodaMedium {
       try {
         result = await this.host.dispatchTurn({ ...request, onEvent: (event) => {
           if (!acceptingEvents) return;
-          started = true;
+          if (!started) {
+            started = true;
+            if (!cancelPresence) armPresence();
+          }
           reply.onEvent(event);
         } });
       } catch (error) {
@@ -477,13 +520,13 @@ export class SlackAdapter implements OodaMedium {
       this.webClient.chat.update({ channel: target.channelId, ts, text: formatted, blocks }), ts);
   }
 
-  async send(target: MediumDeliveryTarget, text: string, blocks: SlackBlocks | undefined, source: DeliverySource) {
+  async send(target: MediumDeliveryTarget, text: string, blocks: SlackBlocks | undefined, source: DeliverySource, onSent?: () => void) {
     const posting = this.posting();
-    return this.sendChunks(posting, await this.resolveDelivery(target, posting), text, blocks, source);
+    return this.sendChunks(posting, await this.resolveDelivery(target, posting), text, blocks, source, onSent);
   }
 
   private async sendChunks(posting: SlackPosting, { destination, evictDm }: ResolvedDelivery, text: string,
-    blocks?: SlackBlocks, source?: DeliverySource) {
+    blocks?: SlackBlocks, source?: DeliverySource, onSent?: () => void) {
     const target = { ...destination, accountId: posting.cfg.accountId };
     const formatted = formatSlackText(text, posting.cfg.formatMrkdwn && !blocks);
     const chunks = splitSlackText(formatted || (blocks?.length ? "Slack message" : ""));
@@ -496,6 +539,7 @@ export class SlackAdapter implements OodaMedium {
         if (evictDm && STALE_DM_ERRORS.has(slackError(error) ?? "")) evictDm();
         throw error;
       }
+      if (index === 0) onSent?.();
       if (source) this.visibleReplies.get(source.sessionId)?.(target);
     }
     return posts;

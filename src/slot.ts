@@ -1,11 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { SlackPostUncertainError } from "./outbound.js";
+import { isDefiniteCreateRejection, isLostMessage, slackError, SlackPostUncertainError } from "./outbound.js";
+
+type Lost = { kind: "lost"; ts: string; code: string };
+type Uncertain = { kind: "uncertain"; operationId: string };
 
 type SlotState =
-  | { kind: "empty"; operationId?: string }
-  | { kind: "creating" }
-  | { kind: "posted"; ts: string; text?: string }
-  | { kind: "uncertain" };
+  | { kind: "empty" }
+  | { kind: "creating"; operationId: string }
+  | { kind: "posted"; ts: string; text?: string; unconfirmedEdit?: true }
+  | Lost
+  | Uncertain;
+
+type SlotRender = { kind: "created" | "posted"; ts: string } | { kind: "deferred" } | Lost | Uncertain;
 
 /** One logical Slack message. The owner serializes renders and deletes. */
 export class SlackMessageSlot {
@@ -13,36 +19,57 @@ export class SlackMessageSlot {
 
   get empty(): boolean { return this.state.kind === "empty"; }
   get uncertain(): boolean { return this.state.kind === "uncertain"; }
+  get unconfirmedEdit(): boolean { return this.state.kind === "posted" && this.state.unconfirmedEdit === true; }
 
   async render(text: string, delivery: {
     post(operationId: string): Promise<string>;
     update(ts: string): Promise<void>;
-  }, knownTs?: string | null): Promise<string | undefined> {
+    replaceLost?: boolean;
+  }, knownTs?: string | null): Promise<SlotRender> {
     if (this.state.kind === "empty" && knownTs) this.state = { kind: "posted", ts: knownTs };
-    if (this.state.kind === "posted") {
-      if (this.state.text !== text) {
-        await delivery.update(this.state.ts);
-        this.state.text = text;
+    const state = this.state;
+    if (state.kind === "creating") return { kind: "deferred" };
+    if (state.kind === "uncertain") return state;
+    if (state.kind === "posted") {
+      if (state.text !== text) {
+        try {
+          await delivery.update(state.ts);
+        } catch (error) {
+          const code = slackError(error);
+          if (code && isLostMessage(code)) return this.state = { kind: "lost", ts: state.ts, code };
+          if (!isDefiniteCreateRejection(error)) {
+            state.text = undefined;
+            state.unconfirmedEdit = true;
+          }
+          throw error;
+        }
+        state.text = text;
       }
-      return;
+      return { kind: "posted", ts: state.ts };
     }
-    if (this.state.kind !== "empty") return;
+    if (state.kind === "lost" && !delivery.replaceLost) return state;
 
-    const operationId = this.state.operationId ?? randomUUID();
-    this.state = { kind: "creating" };
+    // A definite rejection frees the slot; the next create may claim a different thread.
+    const operationId = randomUUID();
+    this.state = { kind: "creating", operationId };
     try {
       const ts = await delivery.post(operationId);
       this.state = { kind: "posted", ts, text };
-      return ts;
+      return { kind: "created", ts };
     } catch (error) {
-      this.state = error instanceof SlackPostUncertainError ? { kind: "uncertain" } : { kind: "empty", operationId };
+      const uncertain = error instanceof SlackPostUncertainError || (error instanceof Error && error.name === "AbortError");
+      this.state = uncertain ? { kind: "uncertain", operationId } : { kind: "empty" };
       throw error;
     }
   }
 
   async delete(remove: (ts: string) => Promise<void>): Promise<void> {
     if (this.state.kind !== "posted") return;
-    await remove(this.state.ts);
+    try {
+      await remove(this.state.ts);
+    } catch (error) {
+      if (slackError(error) !== "message_not_found") throw error;
+    }
     this.state = { kind: "empty" };
   }
 }

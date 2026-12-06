@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ErrorCode, WebClient, type ChatPostMessageArguments, type WebAPICallResult } from "@slack/web-api";
 import type { MediumDeliveryTarget, OodaHostContext } from "@unblocklabs/ooda-sdk";
+import { raceAbort } from "@unblocklabs/ooda-sdk";
 import type { SlackConfig } from "./config.js";
 
 export type SlackBlocks = Extract<ChatPostMessageArguments, { blocks: unknown }>["blocks"];
@@ -57,18 +58,22 @@ const CREATE_REJECTIONS = new Set([
   "invalid_blocks", "invalid_blocks_format", "msg_too_long", "no_text",
   "thread_not_found", "account_inactive", "message_limit_exceeded", "cannot_reply_to_message",
 ]);
-const UPDATE_REJECTIONS = new Set(["cant_update_message", "message_not_found", "edit_window_closed"]);
+const LOST_MESSAGE_CODES = new Set(["cant_update_message", "message_not_found", "edit_window_closed"]);
 
 export function isRateLimited(error: unknown): error is { code: ErrorCode.RateLimitedError; retryAfter?: unknown } {
   return typeof error === "object" && error !== null && "code" in error && error.code === ErrorCode.RateLimitedError;
 }
 
 export function isDefiniteCreateRejection(error: unknown): boolean {
-  return isRateLimited(error) || CREATE_REJECTIONS.has(slackError(error) ?? "");
+  return !(error instanceof SlackPostUncertainError) && (isRateLimited(error) || CREATE_REJECTIONS.has(slackError(error) ?? ""));
+}
+
+export function isLostMessage(code: string): boolean {
+  return LOST_MESSAGE_CODES.has(code);
 }
 
 export function isPermanentUpdateRejection(code: string | undefined): boolean {
-  return code !== undefined && (CREATE_REJECTIONS.has(code) || UPDATE_REJECTIONS.has(code));
+  return code !== undefined && (CREATE_REJECTIONS.has(code) || isLostMessage(code));
 }
 
 export function parseSlackAddress(raw: string): { userId: string } | { channelId: string } {
@@ -120,19 +125,22 @@ export class SlackPostUncertainError extends Error {
   }
 }
 
-export function postClient(token: string): WebClient {
-  return new WebClient(token, { retryConfig: { retries: 0 }, rejectRateLimitedCalls: true });
+export function postClient(token: string | undefined, requestSignal?: () => AbortSignal | undefined): WebClient {
+  return new WebClient(token, {
+    retryConfig: { retries: 0 }, rejectRateLimitedCalls: true,
+    requestInterceptor: requestSignal && ((request) => ({ ...request, signal: requestSignal() })),
+  });
 }
 
-async function postWithRateLimit(client: WebClient, args: ChatPostMessageArguments,
-  maxWaitMs: number, maxAttempts: number, signal: AbortSignal) {
+export async function withSlackRateLimit<T>(send: () => Promise<T>,
+  maxWaitMs: number, maxAttempts: number, signal: AbortSignal, requestSignal?: AbortSignal) {
   const deadline = Date.now() + maxWaitMs;
   // Wall-clock adjustments must not extend the retry window.
   const monotonicDeadline = performance.now() + maxWaitMs;
   const remainingMs = () => Math.min(deadline - Date.now(), monotonicDeadline - performance.now());
   for (let attempt = 1; ; attempt++) {
     try {
-      return await client.chat.postMessage(args);
+      return await raceAbort(send(), requestSignal);
     } catch (error) {
       if ((maxAttempts && attempt >= maxAttempts) || !maxWaitMs || signal.aborted
         || !isRateLimited(error) || typeof error.retryAfter !== "number") throw error;
@@ -153,10 +161,10 @@ async function postWithRateLimit(client: WebClient, args: ChatPostMessageArgumen
 export type SlackPosting = { postWeb: WebClient; cfg: SlackConfig; signal: AbortSignal };
 
 export function postSlack(host: OodaHostContext, { postWeb, cfg, signal }: SlackPosting, target: MediumDeliveryTarget,
-  text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = cfg.rateLimitMaxWaitMs) {
-  return writeSlack(host, source, target, "post", () => postWithRateLimit(postWeb, {
+  text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = cfg.rateLimitMaxWaitMs, requestSignal?: AbortSignal) {
+  return writeSlack(host, source, target, "post", () => withSlackRateLimit(() => postWeb.chat.postMessage({
     channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
-  }, maxWaitMs, cfg.rateLimitMaxAttempts, signal));
+  }), maxWaitMs, cfg.rateLimitMaxAttempts, signal, requestSignal));
 }
 
 export async function writeSlack<T extends WebAPICallResult>(
@@ -166,11 +174,12 @@ export async function writeSlack<T extends WebAPICallResult>(
   action: SlackWriteAction,
   call: () => Promise<T>,
   messageId?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
   const record = source && beginSlackWrite(host, source, target, action, messageId);
   let response: T;
   try {
-    response = await call();
+    response = await raceAbort(call(), signal);
     if (!response.ok) {
       throw Object.assign(new Error(response.error ?? "Slack write failed"), {
         code: ErrorCode.PlatformError, data: { error: response.error },
