@@ -10,7 +10,8 @@ interface SlackDirectoryUser {
   realName?: string;
   displayName?: string;
   email?: string;
-  isBot: boolean;
+  isBot?: boolean;
+  isGuest?: boolean;
   deleted: boolean;
   tz?: string;
   title?: string;
@@ -19,14 +20,17 @@ interface SlackDirectoryUser {
 function normalizeUser(user?: UsersInfoResponse["user"]): SlackDirectoryUser | null {
   if (!user?.id) return null;
   const { profile } = user;
+  const isGuest = user.is_restricted === true || user.is_ultra_restricted === true ? true
+    : user.is_restricted === false && user.is_ultra_restricted === false ? false : undefined;
   return {
     id: user.id,
-    teamId: user.team_id ?? profile?.team,
+    teamId: user.team_id?.trim() || undefined,
     name: user.name,
     realName: user.real_name ?? profile?.real_name,
     displayName: profile?.display_name,
     email: profile?.email,
-    isBot: user.is_bot ?? false,
+    isBot: user.id === "USLACKBOT" ? true : user.is_bot,
+    isGuest,
     deleted: user.deleted ?? false,
     tz: user.tz,
     title: profile?.title,
@@ -73,7 +77,7 @@ export function createSlackDirectory(context: () => { token: string; shutdown: A
     },
     async getUser(userId: string, { signal }: { signal?: AbortSignal } = {}) {
       const response = await callDirectory("users.info", (client) => client.users.info({ user: userId }), signal);
-      return normalizeUser(response?.user);
+      return response?.ok && response.user?.id === userId ? normalizeUser(response.user) : null;
     },
   };
 }

@@ -38,6 +38,7 @@ export interface SlackConfig {
   allowBots: boolean;
   labelSenders: boolean;
   nameCacheMax: number;
+  userLookupCacheMs: number;
   enrichmentTimeoutMs: number;
   dmOpenTimeoutMs: number;
   initialHistoryLimit: number;
@@ -144,6 +145,7 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     allowBots: boolean(raw.allowBots) ?? false,
     labelSenders: boolean(raw.labelSenders) ?? false,
     nameCacheMax: number("nameCacheMax", 1000),
+    userLookupCacheMs: number("userLookupCacheMs", 300_000),
     enrichmentTimeoutMs: timer("enrichmentTimeoutMs", 10_000),
     dmOpenTimeoutMs: timer("dmOpenTimeoutMs", 15_000),
     initialHistoryLimit: number("initialHistoryLimit", 0, Number.MAX_SAFE_INTEGER - 2),

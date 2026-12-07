@@ -67,7 +67,8 @@ export class ReplyWriter {
   format(text: string): string { return formatSlackText(text, this.config.formatMrkdwn); }
 
   startStream(recipient: { teamId?: string; userId?: string }) {
-    if (!this.config.nativeStreaming || !this.config.streamEdits || this.config.progressCards || !this.snapshot.target.threadId) return;
+    if (!recipient.teamId || !recipient.userId || !this.config.nativeStreaming || !this.config.streamEdits
+      || this.config.progressCards || !this.snapshot.target.threadId) return;
     const target = this.destination();
     if (!target.threadId) return;
     const streamer = this.writeClient.chatStream({

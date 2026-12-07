@@ -7,7 +7,7 @@ import type {
   MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
 } from "@unblocklabs/ooda-sdk";
 import { ChildCardPresenter } from "./cards.js";
-import { routeSlackEvent, slackSessionKey, type SlackInboundEvent } from "./classify.js";
+import { routeSlackEvent, slackSenderWorkspace, slackSessionKey, type SlackInboundEvent } from "./classify.js";
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
@@ -29,6 +29,13 @@ function enrichmentSignal(cfg: SlackConfig): AbortSignal {
   return cfg.enrichmentTimeoutMs ? AbortSignal.timeout(cfg.enrichmentTimeoutMs) : new AbortController().signal;
 }
 
+type UserLookup = ReturnType<SlackDirectory["getUser"]>;
+
+function senderName(userId: string, user: Awaited<UserLookup>): string {
+  return [user?.displayName, user?.realName, user?.name]
+    .find((value) => value?.trim())?.replace(/\s+/g, " ").trim() ?? userId;
+}
+
 class SerialByKey {
   private readonly tails = new Map<string, Promise<void>>();
 
@@ -44,11 +51,17 @@ class SerialByKey {
   }
 }
 
-type SlackDispatch = DispatchAcceptedTurnInput & { cleanUserText: string };
+// Older SDKs don't declare workspaceId on Principal, but preserve it on ingress.
+type SlackDispatch = DispatchAcceptedTurnInput & { cleanUserText: string; principal: Principal & { workspaceId?: string } };
 type SlackTranscripts = OodaHostContext["transcripts"] & {
   eventsSince?(opts: { sessionId: string }): CanonicalEvent[];
 };
-type SocketEnvelope = { ack: () => Promise<void>; event: SlackInboundEvent; retry_num?: number };
+type SocketEnvelope = {
+  ack: () => Promise<void>;
+  body?: { is_ext_shared_channel?: boolean };
+  event: SlackInboundEvent;
+  retry_num?: number;
+};
 type ResolvedDelivery = { destination: MediumDeliveryTarget; evictDm?: () => void };
 type ReplySource = { sessionId: string; principal: Principal };
 
@@ -63,7 +76,7 @@ export class SlackAdapter implements OodaMedium {
   private bot?: { userId: string; botId?: string; teamId?: string };
   private unsubscribeChildren?: () => void;
   private readonly pending = new Set<Promise<void>>();
-  private readonly senderNames = new Map<string, Promise<string>>();
+  private readonly userLookups = new Map<string, { expiresAt: number; lookup: UserLookup }>();
   private dmChannels = new Map<string, Promise<string>>();
   private shutdown = new AbortController();
   private terminalCards = new AbortController();
@@ -159,6 +172,7 @@ export class SlackAdapter implements OodaMedium {
       await socket?.disconnect();
     } finally {
       while (this.pending.size) await Promise.all(this.pending);
+      this.userLookups.clear();
       // Keep receiving lifecycle evidence through reauthentication.
       if (!keepCards) {
         this.unsubscribeChildren?.();
@@ -189,8 +203,10 @@ export class SlackAdapter implements OodaMedium {
         this.cards.onConfigReload(true);
       }
       if (this.postWeb !== previousPostWeb || next.accountId !== previous.accountId) this.dmChannels = new Map();
-      if (credentialsChanged || this.userWeb !== previousUserWeb) this.senderNames.clear();
-      this.trimSenderNames(next.nameCacheMax);
+      if (credentialsChanged || this.userWeb !== previousUserWeb || next.userLookupCacheMs !== previous.userLookupCacheMs) {
+        this.userLookups.clear();
+      }
+      this.trimUserLookups(next.nameCacheMax);
       if (!reconnect) return;
       try {
         await this.connect(true);
@@ -200,7 +216,7 @@ export class SlackAdapter implements OodaMedium {
         this.postWeb = previousPostWeb;
         this.userWeb = previousUserWeb;
         this.dmChannels = new Map();
-        this.senderNames.clear();
+        this.userLookups.clear();
         await this.connect(true).catch(() => this.host.logger.error("Slack connection could not be restored after config reload"));
         throw error;
       }
@@ -233,14 +249,15 @@ export class SlackAdapter implements OodaMedium {
     }) ?? false;
   }
 
-  private async receive({ ack, event, retry_num }: SocketEnvelope): Promise<void> {
+  private async receive({ ack, body, event, retry_num }: SocketEnvelope): Promise<void> {
     const cfg = this.cfg;
-    const inbound = this.bot && routeSlackEvent(event, cfg, this.bot.userId, this.bot.botId);
+    const bot = this.bot;
+    const inbound = bot && routeSlackEvent(event, cfg, bot.userId, bot.botId);
     if (!inbound) {
       await ack();
       return;
     }
-    const { sessionKey, principal, firstReplyOnly, allowSilentReply, requiresParticipatingThread, prompt: cleanUserText } = inbound;
+    const { sessionKey, firstReplyOnly, allowSilentReply, allowBots, requiresParticipatingThread, prompt: cleanUserText } = inbound;
     const eventKey = `slack:${encodeURIComponent(cfg.accountId)}:${event.channel}:${event.ts}`;
     // commitIngress is insert-on-miss, not a probe. Only read the old key for retries
     // (or envelopes with no retry metadata); always write the account-scoped key.
@@ -254,7 +271,7 @@ export class SlackAdapter implements OodaMedium {
     const shared = this.enriching.get(eventKey) ?? { users: 0 };
     this.enriching.set(eventKey, shared);
     shared.users++;
-    const enrich = () => shared.result ??= this.enrich(cfg, event, principal);
+    const enrich = () => shared.result ??= this.enrich(cfg, event, allowBots);
     // Observe an eagerly started rejection until the serialized commit can await it.
     if (!requiresParticipatingThread) void enrich().catch(() => {});
     await this.ingress.run(sessionKey, async () => {
@@ -264,11 +281,24 @@ export class SlackAdapter implements OodaMedium {
         await ack();
         return;
       }
-      const [{ userName, images, attachments, notes }, history] = await Promise.all([
+      const [enriched, history] = await Promise.all([
         enrich(),
         !session && historyLimit > 0 ? this.threadHistory(cfg, event, historyLimit) : undefined,
       ]);
-      principal.userName = userName;
+      if (!enriched) {
+        await ack();
+        return;
+      }
+      const { user, userName, images, attachments, notes } = enriched;
+      const externallyShared = body?.is_ext_shared_channel;
+      const workspaceId = slackSenderWorkspace(event, externallyShared, bot?.teamId, user?.teamId);
+      const principal = {
+        ...inbound.principal, userName,
+        isBot: inbound.principal.isBot || user?.isBot === true,
+        isGuest: user?.teamId && user.teamId !== workspaceId ? undefined : user?.isGuest,
+        workspaceId,
+        senderVerified: externallyShared !== true || workspaceId !== undefined,
+      };
       const text = [cleanUserText, ...notes].filter(Boolean).join("\n");
       const labeled = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
       const prompt = [history, labeled, allowSilentReply ? SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
@@ -317,9 +347,12 @@ export class SlackAdapter implements OodaMedium {
     });
   }
 
-  private async enrich(cfg: SlackConfig, event: SlackInboundEvent, principal: Principal) {
+  private async enrich(cfg: SlackConfig, event: SlackInboundEvent, allowBots: boolean) {
+    const userId = event.user?.trim();
+    const user = userId ? await this.lookupUser(cfg, userId) : null;
+    if (user?.isBot && !allowBots) return null;
+    const userName = cfg.labelSenders && userId ? senderName(userId, user) : undefined;
     const signal = enrichmentSignal(cfg);
-    const name = cfg.labelSenders && principal.userId ? this.senderName(principal.userId, signal) : undefined;
     const files = await Promise.all((event.files ?? []).map(async (file) => {
       try {
         return { file: await downloadSlackFile(cfg, file, signal) };
@@ -336,7 +369,7 @@ export class SlackAdapter implements OodaMedium {
       if (mimeType.startsWith("image/")) images.push({ data: data.toString("base64"), mimeType });
       return `[Attached file: ${localPath} (${name}, ${mimeType})]`;
     });
-    return { userName: await name, images: images.length ? images : undefined, attachments: attachments.length ? attachments : undefined, notes };
+    return { user, userName, images: images.length ? images : undefined, attachments: attachments.length ? attachments : undefined, notes };
   }
 
   private async threadHistory(cfg: SlackConfig, event: SlackInboundEvent, limit: number): Promise<string | undefined> {
@@ -353,35 +386,42 @@ export class SlackAdapter implements OodaMedium {
       return time < before && body ? [{ time, body, user }] : [];
     }).sort((a, b) => a.time - b.time).slice(-limit);
     if (!messages.length) return;
-    const lines = await Promise.all(messages.map(async ({ body, user }) =>
-      cfg.labelSenders && user ? `${await this.senderName(user, signal)}: ${body}` : body));
+    const lines = await Promise.all(messages.map(async ({ body, user }) => {
+      if (!cfg.labelSenders || !user) return body;
+      const info = signal.aborted ? null : await raceAbort(this.lookupUser(cfg, user), signal).catch(() => null);
+      return `${senderName(user, info)}: ${body}`;
+    }));
     const history = lines.join("\n").replace(/<(\/?slack_thread_history)>/g, "&lt;$1&gt;");
     return `<slack_thread_history>\n${history}\n</slack_thread_history>`;
   }
 
-  private async senderName(userId: string, signal: AbortSignal): Promise<string> {
-    if (signal.aborted) return userId;
-    let name = this.senderNames.get(userId);
-    if (!name) {
-      name = this.readWebClient.users.info({ user: userId }).then(({ ok, user }) => {
-        if (!ok) throw new Error("Slack users.info failed");
-        return [user?.profile?.display_name, user?.real_name, user?.profile?.real_name, user?.name]
-          .find((value) => value?.trim())?.replace(/\s+/g, " ").trim() ?? userId;
-      }).catch(() => {
-        if (this.senderNames.get(userId) === name) this.senderNames.delete(userId);
-        return userId;
-      });
-      this.senderNames.set(userId, name);
-      this.trimSenderNames(this.cfg.nameCacheMax);
+  private lookupUser(cfg: SlackConfig, userId: string): UserLookup {
+    const { userLookupCacheMs: ttl, nameCacheMax } = this.cfg;
+    const cached = this.userLookups.get(userId);
+    if (ttl && cached && cached.expiresAt > Date.now()) return cached.lookup;
+    const lookup = this.directory.getUser(userId, { signal: enrichmentSignal(cfg) }).then((user) => {
+      if (!user) throw new Error("no matching user");
+      return user;
+    }).catch((error: unknown) => {
+      console.warn("Slack users.info lookup failed", userId, error instanceof Error ? error.message : String(error));
+      return null;
+    });
+    if (ttl) {
+      // Coalesce in-flight lookups and cache misses to avoid hammering Slack during failures.
+      const entry = { expiresAt: Infinity, lookup };
+      this.userLookups.delete(userId);
+      this.userLookups.set(userId, entry);
+      this.trimUserLookups(nameCacheMax);
+      void lookup.then(() => { entry.expiresAt = Date.now() + ttl; });
     }
-    return raceAbort(name, signal).catch(() => userId);
+    return lookup;
   }
 
-  private trimSenderNames(max: number): void {
+  private trimUserLookups(max: number): void {
     if (!max) return;
-    for (const userId of this.senderNames.keys()) {
-      if (this.senderNames.size <= max) break;
-      this.senderNames.delete(userId);
+    for (const userId of this.userLookups.keys()) {
+      if (this.userLookups.size <= max) break;
+      this.userLookups.delete(userId);
     }
   }
 
@@ -438,7 +478,7 @@ export class SlackAdapter implements OodaMedium {
     const { cfg } = clients;
     const writer = new ReplyWriter(this.host, { ...clients, accountId: cfg.accountId, target: origin }, sessionId,
       (target) => this.claimReplyTarget(target, request), () => confirmWrite());
-    const reply = new SlackReply(writer, { teamId: this.bot?.teamId, userId: principal.userId }, request.lane);
+    const reply = new SlackReply(writer, { teamId: principal.workspaceId, userId: principal.userId }, request.lane);
     const ordering = this.cards.beginParent(sessionId);
     let acceptingEvents = true;
     let started = false;

@@ -15,7 +15,7 @@ Set `appToken` and `botToken` in the host's `ooda-slack` plugin config. DMs and 
 
 Reply mode precedence is exact channel → `channels["*"]` → `replyToModeByChatType` → `replyToMode` (default `all`). `all` threads every implicit reply to a new message, `first` threads the first logical reply, and `off` leaves replies to new messages at top level. Existing threads and explicit tool targets are preserved. The ingress session key uses the original thread or the selected root message, not the number of replies sent.
 
-With `streamEdits` on and `progressCards` off, threaded replies use Slack native streaming by default. Set `nativeStreaming: false` to use message edits instead. `streamBufferSize` defaults to 20 characters; `0` uses the Slack SDK default. If an append fails after Slack confirms a timestamp, the final reply replaces the draft at that timestamp. `replyFlushTimeoutMs` defaults to 10,000; `0` disables the draft flush deadline.
+With `streamEdits` on and `progressCards` off, threaded replies use Slack native streaming when the sender's workspace is known. Set `nativeStreaming: false` to use message edits instead. `streamBufferSize` defaults to 20 characters; `0` uses the Slack SDK default. If an append fails after Slack confirms a timestamp, the final reply replaces the draft at that timestamp. `replyFlushTimeoutMs` defaults to 10,000; `0` disables the draft flush deadline.
 
 With `subagentCards` enabled, `subagentCardUpdateIntervalMs` defaults to 20,000. Tool activity is coalesced between edits; `0` lets it flush as soon as the previous edit finishes. Milestones and terminal states bypass the interval. `subagentCardEditTimeoutMs` defaults to 10,000; `0` disables the edit deadline. `subagentCardTerminalMaxAttempts` defaults to 6; `0` allows unlimited terminal edit attempts.
 
@@ -23,7 +23,7 @@ Ingress commits through the host before ACK. Slack dispatches each accepted even
 
 `accountId` defaults to `default`. Use a distinct label per workspace to separate ingress dedupe without changing Slack session keys.
 
-`enrichmentTimeoutMs` defaults to 10,000 (0 disables the deadline). Unavailable attachments include their Slack file ID when present so they can be retried with `message download-file`.
+`enrichmentTimeoutMs` defaults to 10,000 (0 disables the deadline). User lookups and file downloads have separate deadlines. Unavailable attachments include their Slack file ID when present so they can be retried with `message download-file`.
 
 `initialHistoryLimit` defaults to `0` (disabled). Set it globally or in `channels` to include up to that many prior messages from one Slack replies page when the agent first joins a thread. A failed or timed-out fetch does not block the turn.
 
@@ -31,8 +31,10 @@ Set `userToken` to use a separate token for conversation history, thread replies
 
 SDK 1.4 hosts can use the read-only `slack.directory` capability for `listUsers` and `getUser`. The read token needs `users:read`, plus `users:read.email` to return email addresses.
 
+Incoming sender lookups cache results and failures for `userLookupCacheMs` (default 300,000; `0` disables caching).
+
 `rateLimitMaxWaitMs` defaults to 10,000 (0 disables retries). A single `chat.postMessage` retries only on a confirmed rate limit within that wait budget, up to `rateLimitMaxAttempts` attempts (default 3; 0 removes the attempt cap). If Slack may have accepted a message, do not resend it.
 
 `dmOpenTimeoutMs` defaults to 15,000. Set it to `0` to disable the deadline; stopping the adapter still cancels pending DM opens.
 
-Local caps are `nameCacheMax` (1,000 names), `downloadMaxBytes` (25 MiB), and `taskCardTitleMaxChars` / `taskCardOutputMaxChars` / `taskCardBodyMaxChars` (180 / 320 / 2,800). Set any of these to `0` to remove that local cap; Slack's Block Kit limits still apply. `toolDownloadTimeoutMs` defaults to 30,000; `0` disables the download deadline. Automatic child cards require the child's Slack account to match the connected account.
+Local caps are `nameCacheMax` (1,000 cached users), `downloadMaxBytes` (25 MiB), and `taskCardTitleMaxChars` / `taskCardOutputMaxChars` / `taskCardBodyMaxChars` (180 / 320 / 2,800). Set any of these to `0` to remove that local cap; Slack's Block Kit limits still apply. `toolDownloadTimeoutMs` defaults to 30,000; `0` disables the download deadline. Automatic child cards require the child's Slack account to match the connected account.

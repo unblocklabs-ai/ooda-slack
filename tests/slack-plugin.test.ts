@@ -94,7 +94,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
     if (override) return override;
     switch (method) {
       case "auth.test": return { ok: true, user_id: "UBOT", bot_id: "BSELF", team_id: "TWORKSPACE" };
-      case "users.info": return { ok: true, user: { profile: { display_name: "  Avery  Lee " } } };
+      case "users.info": return { ok: true, user: { id: args.user, team_id: "TWORKSPACE", profile: { display_name: "  Avery  Lee " } } };
       case "users.list": return { ok: true, members: [{ id: "U123" }] };
       case "chat.postMessage": {
         const ts = `post-${calls.length}`;
@@ -211,11 +211,12 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
   }));
   t.after(async () => { await setup; await registered[0]?.stop(); });
 
-  function emit(payload = event(), failAck = false, retryNum?: number) {
+  function emit(payload = event(), failAck = false, retryNum?: number, body?: Record<string, unknown>) {
     assert.ok(socket);
     const acked = gate();
     socket.emit(payload.type, {
       event: payload,
+      body,
       retry_num: retryNum,
       async ack() {
         log.push("ack");
@@ -253,7 +254,7 @@ test("SDK 1.3 host without capability registration commits before ACK and dedupe
   f.emit(event(undefined, { text: "<@UBOT> hello" }));
   f.emit(event(undefined, { type: "app_mention", text: "<@UBOT> hello" }));
   await until(() => f.log.filter((e) => e === "ack").length === 2);
-  assert.deepEqual(f.log, ["commit", "ack", "dispatch", "duplicate", "ack"]);
+  assert.deepEqual(f.log.filter((entry) => entry !== "users.info"), ["commit", "ack", "dispatch", "duplicate", "ack"]);
   assert.equal(f.dispatches[0].prompt, "hello");
   assert.equal(f.dispatches[0].cleanUserText, "hello");
   assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:1725550000.000001");
@@ -263,6 +264,116 @@ test("SDK 1.3 host without capability registration commits before ACK and dedupe
     firstReplyOnly: false, allowSilentReply: false, accountId: "default", channelId: "C123",
     threadId: "1725550000.000001", messageId: "1725550000.000001", cleanUserText: "hello",
   });
+});
+
+test("Socket Mode attests sender facts without turning Slack Connect delivery teams into membership", async (t) => {
+  const f = fixture(t, { allowBots: true, userLookupCacheMs: 0 });
+  t.mock.method(console, "warn", () => {});
+  const host = "TWORKSPACE";
+  const external = "T_SAKARA";
+  const member = { is_bot: false, is_restricted: false, is_ultra_restricted: false };
+  let directoryUser: Record<string, unknown> | undefined;
+  f.controls.slack = async (method, { user }) => {
+    if (method !== "users.info") return;
+    if (!directoryUser) throw slackPlatformError("user_not_found");
+    return { ok: true, user: { id: user, ...directoryUser } };
+  };
+  await f.start();
+  const cases = [
+    { name: "local message uses the matching event team", shared: false, fields: { team: host }, directory: member,
+      want: { workspaceId: host, isBot: false, isGuest: false } },
+    { name: "local app mention uses the matching source team", shared: false, fields: { type: "app_mention", source_team: host }, directory: member,
+      want: { workspaceId: host, isBot: false, isGuest: false } },
+    { name: "shared message prefers user_team without claiming membership from a conflicting directory", shared: true,
+      fields: { user_team: external, team: host, source_team: host }, directory: { ...member, team_id: host },
+      want: { workspaceId: external, isBot: false, isGuest: undefined } },
+    { name: "shared message with no home team fails closed", shared: true, fields: { team: host, source_team: host },
+      want: { workspaceId: undefined, isBot: false, isGuest: undefined, senderVerified: false } },
+    { name: "shared app mention can confirm home via users.info", shared: true, fields: { type: "app_mention", team: host },
+      directory: { ...member, team_id: external }, want: { workspaceId: external, isBot: false, isGuest: false } },
+    { name: "missing sharing flag cannot attest a sender from matching event teams or profile.team", fields: { team: host, source_team: host },
+      directory: { profile: { team: host }, is_restricted: false }, want: { workspaceId: undefined, isBot: false, isGuest: undefined } },
+    { name: "missing envelope cannot attest a sender from matching event teams", omitBody: true, fields: { team: host, source_team: host },
+      directory: {}, want: { workspaceId: undefined, isBot: false, isGuest: undefined } },
+    { name: "matching local event team does not attest membership after lookup failure", shared: false, fields: { team: host },
+      want: { workspaceId: host, isBot: false, isGuest: undefined } },
+    { name: "envelope team alone is not sender evidence", fields: {}, directory: {},
+      want: { workspaceId: undefined, isBot: false, isGuest: undefined } },
+    { name: "a directory record for a different user is not sender evidence", shared: true, fields: { team: host },
+      directory: { ...member, id: "UOTHER", team_id: host }, want: { workspaceId: undefined, isBot: false, isGuest: undefined, senderVerified: false } },
+    { name: "conflicting event teams cannot prove a local sender", shared: false, fields: { team: host, source_team: external }, directory: member,
+      want: { workspaceId: undefined, isBot: false, isGuest: false } },
+    { name: "fresh directory evidence identifies a restricted guest", fields: {}, directory: { ...member, team_id: host, is_restricted: true },
+      want: { workspaceId: host, isBot: false, isGuest: true } },
+    { name: "ultra-restricted user is a guest", fields: {}, directory: { ...member, team_id: host, is_ultra_restricted: true },
+      want: { workspaceId: host, isBot: false, isGuest: true } },
+    { name: "legacy bot message has a bot ID but no Slack user ID", fields: { user: undefined, bot_id: "BOTHER", subtype: "bot_message" },
+      want: { userId: "BOTHER", workspaceId: undefined, isBot: true, isGuest: undefined } },
+    { name: "bot_profile identifies a bot even with a user ID", fields: { bot_profile: { id: "BOTHER" } }, directory: member,
+      want: { workspaceId: undefined, isBot: true, isGuest: false } },
+    { name: "Slackbot remains a bot without a directory record or other bot markers", fields: { user: "USLACKBOT" },
+      want: { userId: "USLACKBOT", workspaceId: undefined, isBot: true, isGuest: undefined } },
+    { name: "users.info identifies a bot with no event bot markers", shared: false, fields: { team: host }, directory: { ...member, is_bot: true },
+      want: { workspaceId: host, isBot: true, isGuest: false } },
+  ];
+  for (const [index, { name, shared, omitBody, fields, directory, want }] of cases.entries()) {
+    await t.test(name, async () => {
+      directoryUser = directory;
+      const ts = `1725550010.${String(index).padStart(6, "0")}`;
+      const payload = event(ts, { channel_type: "channel", event_ts: ts, text: "<@UBOT> hello", ...fields });
+      await f.emit(payload, false, 0, omitBody ? undefined : {
+        type: "event_callback", team_id: host, api_app_id: "A_FIXTURE", event: payload,
+        event_id: `Ev${index}`, event_time: 1725550010,
+        ...(shared === undefined ? {} : { is_ext_shared_channel: shared }),
+        authorizations: [{ team_id: host, user_id: "UBOT", is_bot: true, is_enterprise_install: false }],
+      });
+      const expected = { userId: "U123", senderVerified: true, ...want };
+      assert.partialDeepStrictEqual(f.committed.get(`slack:default:C123:${ts}`)?.principal, expected);
+      await until(() => f.dispatches.some(({ principal }) => principal.messageId === ts));
+      assert.partialDeepStrictEqual(f.dispatches.find(({ principal }) => principal.messageId === ts)?.principal, expected);
+    });
+  }
+});
+
+test("failed users.info preserves human ingress and is retried after the cache TTL", async (t) => {
+  const f = fixture(t, { labelSenders: true });
+  const warnings = t.mock.method(console, "warn", () => {});
+  t.mock.timers.enable({ apis: ["Date"] });
+  f.controls.slack = async (method) => {
+    if (method === "users.info") throw slackPlatformError("missing_scope");
+  };
+  const lookups = () => f.calls.filter(({ method }) => method === "users.info").length;
+  await f.start();
+  await f.emit(event("1.0"));
+  t.mock.timers.tick(299_999);
+  await f.emit(event("2.0"));
+  assert.equal(lookups(), 1);
+  assert.equal(warnings.mock.callCount(), 1);
+  assert.match(warnings.mock.calls[0].arguments.join(" "), /users\.info.*missing_scope/);
+  t.mock.timers.tick(1);
+  await f.emit(event("3.0"));
+  assert.equal(lookups(), 2);
+  await f.reload({ userLookupCacheMs: 0 });
+  await f.emit(event("4.0"));
+  await f.emit(event("5.0"));
+  await f.medium.stop();
+  assert.equal(lookups(), 4);
+  assert.equal(warnings.mock.callCount(), 4);
+  assert.equal(f.committed.size, 5);
+  assert.equal(f.dispatches.length, 5);
+  for (const { principal } of [...f.committed.values(), ...f.dispatches]) {
+    assert.partialDeepStrictEqual(principal, { isBot: false, isGuest: undefined, userName: "U123" });
+  }
+});
+
+test("a directory-confirmed bot is ACKed without commit when bots are disabled", async (t) => {
+  const f = fixture(t);
+  f.controls.slack = async (method, { user }) => method === "users.info"
+    ? { ok: true, user: { id: user, is_bot: true } } : undefined;
+  await f.start();
+  await f.emit();
+  assert.equal(f.committed.size, 0);
+  assert.equal(f.dispatches.length, 0);
 });
 
 test("ingress dedupe separates accounts without changing the Slack session key", async (t) => {
@@ -312,20 +423,21 @@ test("slack.directory lists pages of normalized users through the registered cap
     assert.equal(limit, cursor === undefined ? 200 : 1);
     if (cursor === undefined) return {
       ok: true, members: [{ id: "U123", team_id: "T1", name: "avery", real_name: "Avery Lee",
-        is_bot: true, deleted: false, tz: "America/New_York", profile: {
+        is_bot: true, is_restricted: true, deleted: false, tz: "America/New_York", profile: {
           display_name: "Avery", email: "avery@example.test", title: "Engineer", phone: "private",
         } }], response_metadata: { next_cursor: "page2==" },
     };
     assert.equal(cursor, "page2==");
-    return { ok: true, members: [{ id: "U456", deleted: true }], response_metadata: { next_cursor: "" } };
+    return { ok: true, members: [{ id: "U456", deleted: true }, { id: "USLACKBOT", is_bot: false }], response_metadata: { next_cursor: "" } };
   };
   const page = await directory.listUsers();
   assert.deepEqual(page, { users: [{ id: "U123", teamId: "T1", name: "avery", realName: "Avery Lee",
-    displayName: "Avery", email: "avery@example.test", isBot: true, deleted: false, tz: "America/New_York", title: "Engineer" }], nextCursor: "page2==" });
+    displayName: "Avery", email: "avery@example.test", isBot: true, isGuest: true, deleted: false, tz: "America/New_York", title: "Engineer" }], nextCursor: "page2==" });
   const last = await directory.listUsers({ cursor: page.nextCursor, limit: -1 });
   assert.equal(last.nextCursor, undefined);
   assert.deepEqual(last.users.map(({ id, isBot, deleted }) => ({ id, isBot, deleted })), [
-    { id: "U456", isBot: false, deleted: true },
+    { id: "U456", isBot: undefined, deleted: true },
+    { id: "USLACKBOT", isBot: true, deleted: false },
   ]);
 });
 
@@ -361,6 +473,7 @@ test("directory rate limiting does not retry or pause the shared read client, an
   const url = await slackServer(t, async (req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/auth.test") return res.end('{"ok":true,"user_id":"UBOT"}');
+    if (req.url === "/api/users.info") return res.end('{"ok":true,"user":{"id":"U123","is_bot":false}}');
     if (req.url === "/api/conversations.history") return res.end('{"ok":true,"messages":[{"text":"history"}]}');
     assert.equal(req.url, "/api/users.list");
     const body = await readStreamText(req);
@@ -514,14 +627,14 @@ test("commit failure leaves Slack unacknowledged; ACK failure after commit does 
   f.controls.beforeCommit = () => { throw new Error("write failed"); };
   f.emit();
   await until(() => f.warnings.length === 1);
-  assert.deepEqual(f.log, []);
+  assert.deepEqual(f.log.filter((entry) => entry !== "users.info"), []);
   assert.equal(f.committed.size, 0);
   f.controls.beforeCommit = () => {};
   f.emit(event(), true);
   await until(() => f.dispatches.length === 1);
   f.emit();
   await until(() => f.log.at(-1) === "ack" && f.log.includes("duplicate"));
-  assert.deepEqual(f.log, ["commit", "ack", "dispatch", "duplicate", "ack"]);
+  assert.deepEqual(f.log.filter((entry) => entry !== "users.info"), ["commit", "ack", "dispatch", "duplicate", "ack"]);
 });
 
 test("classifies a deterministic DM, channel or group route; per-channel mode overrides chat type then global", () => {
@@ -694,9 +807,37 @@ test("authenticated file shares reach commit and dispatch; external hosts never 
   assert.equal(saved?.recoveryMeta?.cleanUserText, "");
   assert.match(f.dispatches[0].prompt, /^From: Avery Lee \(U123\)\n\[Attached file:/);
   assert.match(f.dispatches[0].prompt, /\[Slack attachment unavailable: bogus \(fileId: FBOGUS\)\]/);
-  assert.equal(f.calls.filter(({ method }) => method === "users.info").length, 1);
+  assert.equal(f.calls.filter(({ method }) => method === "users.info").length, 1, "sender metadata and labels reuse the same lookup across messages");
   assert.deepEqual(f.log.slice(0, 6), ["users.info", "commit", "ack", "reactions.add", "dispatch", "reactions.remove"]);
   assert.deepEqual(f.calls.find(({ method }) => method === "reactions.add")?.args, { channel: "C123", timestamp: "1.0", name: "eyes" });
+});
+
+test("a timed-out users.info request does not cancel the event's file download", async (t) => {
+  const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let directoryClosed = false;
+  const api = await slackServer(t, (req, res) => {
+    req.resume();
+    if (req.url === "/api/users.info") {
+      res.once("close", () => { directoryClosed = true; });
+      return;
+    }
+    assert.equal(req.url, "/api/auth.test");
+    res.setHeader("content-type", "application/json");
+    res.end('{"ok":true,"user_id":"UBOT"}');
+  });
+  t.mock.method(console, "warn", () => {});
+  const f = fixture(t, { enrichmentTimeoutMs: 100, downloadsDir: dir }, false, api);
+  t.mock.method(globalThis, "fetch", async (_url: URL, { signal }: RequestInit) => {
+    signal?.throwIfAborted();
+    return new Response("still available");
+  });
+  await f.start();
+  await f.emit(event("1.0", { files: [{ url_private: "https://files.slack.com/a/file.txt" }] }));
+  await until(() => directoryClosed);
+  const attachment = f.committed.get("slack:default:C123:1.0")?.attachments?.[0];
+  assert.ok(attachment);
+  assert.equal(await readFile(attachment.localPath, "utf8"), "still available");
 });
 
 test("a timed-out attachment leaves a recoverable file ID in the dispatched prompt", async (t) => {
@@ -959,6 +1100,10 @@ test("a timed-out draft edit cannot overwrite a final posted after confirmed del
       res.end(JSON.stringify({ ok: true, user_id: "UBOT" }));
       return;
     }
+    if (method === "users.info") {
+      res.end(JSON.stringify({ ok: true, user: { id: body.get("user"), is_bot: false } }));
+      return;
+    }
     if (method === "chat.update" && text === "Draft + late edit") {
       res.once("close", () => { cancelled = true; });
       applyStalled = () => { if (messages.has(ts)) messages.set(ts, text); };
@@ -1134,7 +1279,7 @@ test("presence re-arms on the first event after a turn waited longer than the de
   }
 });
 
-test("native DM streaming serializes raw markdown and commits the finalized reply without progress footers", async (t) => {
+test("native DM streaming uses the sender's attested team and commits raw markdown without progress footers", async (t) => {
   const f = fixture(t, { progressCards: false, subagentCards: true, streamThrottleMs: 60_000 });
   const start = gate();
   const turn = gate();
@@ -1160,7 +1305,7 @@ test("native DM streaming serializes raw markdown and commits the finalized repl
   };
   await f.start();
   try {
-    await f.emit(event(threadTs, { channel: "D123" }));
+    await f.emit(event(threadTs, { channel: "D123", user_team: "TEXTERNAL" }), false, 0, { is_ext_shared_channel: true });
     await until(() => writes().length === 1);
     const update = f.dispatches[0].onEvent;
     update?.({ type: "delta", text: next.slice(0, 3) });
@@ -1179,7 +1324,7 @@ test("native DM streaming serializes raw markdown and commits the finalized repl
   const [opened, appended, stopped] = writes().map(({ args }) => args);
   assert.equal(opened.channel, "D123");
   assert.equal(opened.thread_ts, threadTs);
-  assert.equal(opened.recipient_team_id, "TWORKSPACE");
+  assert.equal(opened.recipient_team_id, "TEXTERNAL");
   assert.equal(opened.recipient_user_id, "U123");
   assert.equal(appended.ts, ts);
   assert.equal(stopped.ts, ts);
@@ -1192,13 +1337,41 @@ test("native DM streaming serializes raw markdown and commits the finalized repl
   assert.deepEqual(f.warnings, []);
 });
 
-test("successive streamed replies use one async-context storage key for HTTP cancellation", async (t) => {
+test("an unresolved Slack Connect sender gets a normal threaded reply without trying native streaming", async (t) => {
+  const f = fixture(t, { streamBufferSize: 1 });
+  const finish = gate();
+  f.controls.slack = async (method, { user }) => {
+    if (method === "users.info") return { ok: true, user: { id: user } };
+    if (method === "chat.startStream") return { ok: true, ts: "native-draft" };
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "Draft" });
+    await finish.promise;
+    return done(input, "Final");
+  };
+  await f.start();
+  try {
+    await f.emit(event("1.0", { team: "TWORKSPACE" }), false, 0, { is_ext_shared_channel: true });
+    await until(() => f.calls.some(({ method }) => method.startsWith("chat.")));
+    const first = f.calls.find(({ method }) => method.startsWith("chat."));
+    assert.equal(first?.method, "chat.postMessage");
+    assert.equal(first.args.thread_ts, "1.0");
+  } finally {
+    finish.resolve();
+  }
+  await until(() => [...f.messages.values()].includes("Final"));
+  assert.deepEqual([...f.messages.values()], ["Final"]);
+  assert.deepEqual(f.calls.filter(({ method }) => method.startsWith("chat.")).map(({ method }) => method), ["chat.postMessage", "chat.update"]);
+});
+
+test("successive streamed replies do not grow the async-context keys used for HTTP cancellation", async (t) => {
   const run = t.mock.method(AsyncLocalStorage.prototype, "run");
   const f = fixture(t, { streamBufferSize: 1 });
   f.controls.slack = async (method) => {
     if (method === "chat.startStream" || method === "chat.stopStream") return { ok: true, ts: "native-draft" };
   };
   await f.start();
+  let firstTurnStores: number | undefined;
   for (const ts of ["1.0", "2.0"]) {
     const turn = gate();
     f.controls.dispatch = async (input) => {
@@ -1213,9 +1386,11 @@ test("successive streamed replies use one async-context storage key for HTTP can
       turn.resolve();
     }
     await until(() => f.intents.filter(({ status }) => status === "committed").length === Number(ts));
+    const stores = new Set(run.mock.calls.filter(({ arguments: args }) => args[0] instanceof AbortSignal).map((call) => call.this));
+    assert.ok(stores.size > 0);
+    firstTurnStores ??= stores.size;
+    assert.equal(stores.size, firstTurnStores, "the next turn must not register a new async-hook storage key");
   }
-  const stores = new Set(run.mock.calls.filter(({ arguments: args }) => args[0] instanceof AbortSignal).map((call) => call.this));
-  assert.equal(stores.size, 1, "reply cancellation must not register a new async-hook storage key per turn");
 });
 
 for (const [stalled, reconnect] of [["chat.stopStream", true], ["chat.update", false], ["chat.delete", false]] as const) {
@@ -1233,6 +1408,7 @@ for (const [stalled, reconnect] of [["chat.stopStream", true], ["chat.update", f
         releaseRequest = () => res.end(JSON.stringify({ ok: true, ts: "native-draft" }));
         return;
       }
+      if (method === "users.info") return res.end('{"ok":true,"user":{"id":"U123","team_id":"TWORKSPACE"}}');
       res.end(JSON.stringify(method === "auth.test" ? { ok: true, user_id: "UBOT" }
         : method === "chat.appendStream" ? { ok: false, error: "internal_error" } : { ok: true, ts: "native-draft" }));
     });

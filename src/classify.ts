@@ -18,8 +18,20 @@ export interface SlackInboundEvent {
   thread_ts?: string;
   channel_type?: string;
   bot_id?: string;
+  bot_profile?: { id?: string };
   subtype?: string;
+  user_team?: string;
+  source_team?: string;
+  team?: string;
   files?: SlackFile[];
+}
+
+export function slackSenderWorkspace(event: SlackInboundEvent, shared: boolean | undefined, installationTeam?: string, directoryTeam?: string) {
+  const home = event.user_team?.trim() || directoryTeam;
+  if (home || shared !== false) return home;
+  // The delivery workspace is not sender evidence. Use only matching event teams.
+  const teams = [event.team?.trim(), event.source_team?.trim()].filter(Boolean);
+  if (teams.length && teams.every((team) => team === installationTeam)) return installationTeam;
 }
 
 export function slackSessionKey(chatType: SlackChatType, channel: string, threadId?: string | null): string {
@@ -41,15 +53,17 @@ export function classifySlackEvent(
 ) {
   const route = routeSlackEvent(event, cfg, botUserId, botId);
   if (!route) return null;
-  const { requiresParticipatingThread, ...inbound } = route;
+  const { requiresParticipatingThread, allowBots: _allowBots, ...inbound } = route;
   const participatingThread = Boolean(event.thread_ts && hasThreadSession?.(inbound.sessionKey));
   return requiresParticipatingThread && !participatingThread ? null : { ...inbound, participatingThread };
 }
 
 export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
   if (event.type !== "message" && event.type !== "app_mention") return null;
-  const userId = event.user || event.bot_id;
-  if (!event.channel || !event.ts || !userId || event.user === botUserId || (event.bot_id && event.bot_id === botId)) return null;
+  const senderUser = event.user?.trim();
+  const senderBot = event.bot_id?.trim() || event.bot_profile?.id?.trim();
+  const userId = senderUser || senderBot;
+  if (!event.channel || !event.ts || !userId || senderUser === botUserId || (senderBot && senderBot === botId)) return null;
   if (event.subtype && event.subtype !== "file_share" && event.subtype !== "bot_message" && event.subtype !== "thread_broadcast") return null;
 
   const channelType = event.channel_type ?? event.channel[0];
@@ -57,8 +71,9 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
     : channelType === "group" || channelType === "mpim" || channelType === "G" ? "group" : "channel";
   const rule = Object.hasOwn(cfg.channels, event.channel) ? cfg.channels[event.channel] : undefined;
   const defaults = cfg.channels["*"];
-  const isBot = Boolean(event.bot_id || event.subtype === "bot_message");
-  if (isBot && !(rule?.allowBots ?? defaults?.allowBots ?? cfg.allowBots)) return null;
+  const isBot = Boolean(senderBot || event.bot_profile || event.subtype === "bot_message" || senderUser === "USLACKBOT");
+  const allowBots = rule?.allowBots ?? defaults?.allowBots ?? cfg.allowBots;
+  if (isBot && !allowBots) return null;
 
   const policy = chatType === "direct" ? cfg.dmPolicy : cfg.groupPolicy;
   if (policy === "disabled" || (rule?.enabled ?? defaults?.enabled) === false) return null;
@@ -95,6 +110,6 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
   return {
     sessionKey, principal, prompt,
     firstReplyOnly: mode === "first" && !event.thread_ts,
-    mentioned, requiresParticipatingThread, allowSilentReply,
+    mentioned, requiresParticipatingThread, allowSilentReply, allowBots,
   };
 }
