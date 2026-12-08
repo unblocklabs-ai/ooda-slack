@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { ErrorCode, WebClient, type ChatPostMessageArguments, type WebAPICallResult } from "@slack/web-api";
@@ -125,11 +126,45 @@ export class SlackPostUncertainError extends Error {
   }
 }
 
-export function postClient(token: string | undefined, requestSignal?: () => AbortSignal | undefined): WebClient {
-  return new WebClient(token, {
-    retryConfig: { retries: 0 }, rejectRateLimitedCalls: true,
-    requestInterceptor: requestSignal && ((request) => ({ ...request, signal: requestSignal() })),
-  });
+export function assertSlackAccount(target: MediumDeliveryTarget, accountId: string): void {
+  if (target.accountId && target.accountId !== accountId) throw new Error("Slack target belongs to a different account");
+}
+
+export function withTimeoutSignal(timeoutMs: number, base: AbortSignal): AbortSignal;
+export function withTimeoutSignal(timeoutMs: number, base?: AbortSignal): AbortSignal | undefined;
+export function withTimeoutSignal(timeoutMs: number, base?: AbortSignal): AbortSignal | undefined {
+  const timeout = timeoutMs ? AbortSignal.timeout(timeoutMs) : undefined;
+  return base && timeout ? AbortSignal.any([base, timeout]) : base ?? timeout;
+}
+
+export function postClient(token: string | undefined): WebClient {
+  return new WebClient(token, { retryConfig: { retries: 0 }, rejectRateLimitedCalls: true });
+}
+
+const requestSignal = new AsyncLocalStorage<AbortSignal | undefined>();
+
+export function createSignalClient() {
+  let web: WebClient | undefined;
+  const client = (token: string | undefined): WebClient => {
+    if (!web || web.token !== token) {
+      web = new WebClient(token, {
+        retryConfig: { retries: 0 },
+        rejectRateLimitedCalls: true,
+        // Slack's queue starts waiting jobs in the previous job's async context.
+        maxRequestConcurrency: Infinity,
+        requestInterceptor: (request) => ({ ...request, signal: requestSignal.getStore() }),
+      });
+    }
+    return web;
+  };
+  return {
+    client,
+    async run<T>(token: string | undefined, signal: AbortSignal | undefined, fn: (client: WebClient) => Promise<T>): Promise<T> {
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      const current = client(token);
+      return requestSignal.run(signal, () => fn(current));
+    },
+  };
 }
 
 export async function withSlackRateLimit<T>(send: () => Promise<T>,

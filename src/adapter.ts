@@ -12,9 +12,9 @@ import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
 import { formatSlackText } from "./mrkdwn.js";
-import { isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting } from "./outbound.js";
+import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting } from "./outbound.js";
 import { SlackReply } from "./reply.js";
-import { ReplyWriter, type ReplyTargetClaim, type SlackWriteClients } from "./writer.js";
+import { ReplyWriter, type ReplyTargetClaim } from "./writer.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
@@ -87,6 +87,7 @@ export class SlackAdapter implements OodaMedium {
   private readonly ingress = new SerialByKey();
   private readonly turns = new SerialByKey();
   private readonly cards: ChildCardPresenter;
+  private readonly dmClient = createSignalClient();
   private readonly firstReplies = new Map<string, { messageId: string; status: "unused" | "sending" | "reserved" | "used" }>();
   private readonly visibleReplies = new Map<string, (target: MediumDeliveryTarget) => void>();
   readonly directory: SlackDirectory = createSlackDirectory(() => ({
@@ -257,7 +258,10 @@ export class SlackAdapter implements OodaMedium {
       await ack();
       return;
     }
-    const { sessionKey, firstReplyOnly, allowSilentReply, allowBots, requiresParticipatingThread, prompt: cleanUserText } = inbound;
+    const {
+      sessionKey, firstReplyOnly, allowSilentReply, allowBots, requiresParticipatingThread,
+      initialHistoryLimit: historyLimit, prompt: cleanUserText,
+    } = inbound;
     const eventKey = `slack:${encodeURIComponent(cfg.accountId)}:${event.channel}:${event.ts}`;
     // commitIngress is insert-on-miss, not a probe. Only read the old key for retries
     // (or envelopes with no retry metadata); always write the account-scoped key.
@@ -265,9 +269,6 @@ export class SlackAdapter implements OodaMedium {
       await ack();
       return;
     }
-    const historyLimit = event.thread_ts
-      ? cfg.channels[event.channel]?.initialHistoryLimit ?? cfg.channels["*"]?.initialHistoryLimit ?? cfg.initialHistoryLimit
-      : 0;
     const shared = this.enriching.get(eventKey) ?? { users: 0 };
     this.enriching.set(eventKey, shared);
     shared.users++;
@@ -476,10 +477,10 @@ export class SlackAdapter implements OodaMedium {
     const origin = { channelId: principal.channelId, threadId: principal.threadId, accountId: principal.accountId };
     const clients = this.posting();
     const { cfg } = clients;
-    const writer = new ReplyWriter(this.host, { ...clients, accountId: cfg.accountId, target: origin }, sessionId,
+    const writer = new ReplyWriter(this.host, { ...clients, target: origin }, sessionId,
       (target) => this.claimReplyTarget(target, request), () => confirmWrite());
     const reply = new SlackReply(writer, { teamId: principal.workspaceId, userId: principal.userId }, request.lane);
-    const ordering = this.cards.beginParent(sessionId);
+    const releaseParent = this.cards.beginParent(sessionId);
     let acceptingEvents = true;
     let started = false;
     let cancelPresence: (() => void) | undefined;
@@ -494,7 +495,7 @@ export class SlackAdapter implements OodaMedium {
       });
     };
     const confirmWrite = () => {
-      ordering.confirm();
+      releaseParent();
       armPresence();
     };
     this.visibleReplies.set(sessionId, (target) => {
@@ -529,25 +530,21 @@ export class SlackAdapter implements OodaMedium {
       await reply.finish(result.text || (result.aborted ? "Turn cancelled." : ""), result.noReply);
     } finally {
       stopPresence();
-      ordering.close();
+      releaseParent();
       this.visibleReplies.delete(sessionId);
       this.firstReplies.delete(sessionId);
     }
   }
 
-  private assertAccount(target: MediumDeliveryTarget, accountId = this.cfg.accountId): void {
-    if (target.accountId && target.accountId !== accountId) throw new Error("Slack target belongs to a different account");
-  }
-
-  private posting(): SlackWriteClients {
-    return { web: this.webClient, postWeb: this.postWeb, cfg: this.cfg, signal: this.shutdown.signal };
+  private posting(): SlackPosting {
+    return { postWeb: this.postWeb, cfg: this.cfg, signal: this.shutdown.signal };
   }
 
   async write<T extends WebAPICallResult>(
     source: DeliverySource, target: MediumDeliveryTarget, action: "update" | "delete" | "upload",
     call: () => Promise<T>, messageId?: string,
   ): Promise<T> {
-    this.assertAccount(target);
+    assertSlackAccount(target, this.cfg.accountId);
     const address = { ...target, accountId: this.cfg.accountId };
     const result = await writeSlack(this.host, source, address, action, call, messageId);
     if (action !== "delete") this.visibleReplies.get(source.sessionId)?.(address);
@@ -586,12 +583,10 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private async openDm(userId: string, { postWeb, cfg, signal: shutdown }: SlackPosting): Promise<string> {
-    const signal = cfg.dmOpenTimeoutMs ? AbortSignal.any([shutdown, AbortSignal.timeout(cfg.dmOpenTimeoutMs)]) : shutdown;
-    // conversations.open has no per-call signal. A dedicated client's interceptor cancels the HTTP request as well as the wait.
-    const client = new WebClient(postWeb.token, {
-      retryConfig: { retries: 0 }, rejectRateLimitedCalls: true, requestInterceptor: (request) => ({ ...request, signal }),
-    });
-    const result = await raceAbort(client.conversations.open({ users: userId }), signal, () => signal.reason);
+    const signal = withTimeoutSignal(cfg.dmOpenTimeoutMs, shutdown);
+    // conversations.open has no per-call signal; the signal client cancels the HTTP request as well as the wait.
+    const result = await this.dmClient.run(postWeb.token, signal, (client) =>
+      raceAbort(client.conversations.open({ users: userId }), signal, () => signal.reason));
     signal.throwIfAborted();
     const channelId = result?.channel?.id?.trim();
     if (!result?.ok || !channelId) throw new Error(`Slack returned no DM channel ID for ${userId}`);
@@ -599,7 +594,7 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private async resolveDelivery(target: MediumDeliveryTarget, posting: SlackPosting): Promise<ResolvedDelivery> {
-    this.assertAccount(target, posting.cfg.accountId);
+    assertSlackAccount(target, posting.cfg.accountId);
     const address = parseSlackAddress(target.channelId);
     if ("channelId" in address) return { destination: { ...target, channelId: address.channelId } };
     const { userId } = address;

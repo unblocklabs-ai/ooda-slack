@@ -1,20 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { raceAbort, startTimer, type ChildLifecycleEvent, type ChildRunInfo, type OodaHostContext } from "@unblocklabs/ooda-sdk";
-import { boundedText, isPermanentUpdateRejection, isRateLimited, plainSection, postClient, postSlack, slackError, writeSlack, type SlackBlocks } from "./outbound.js";
+import type { SlackConfig } from "./config.js";
+import { boundedText, createSignalClient, isPermanentUpdateRejection, isRateLimited, plainSection, postSlack, slackError, withTimeoutSignal, writeSlack, type SlackBlocks, type SlackPosting } from "./outbound.js";
 import { SlackMessageSlot } from "./slot.js";
-import type { SlackWriteClients } from "./writer.js";
 
 type TerminalEdit = {
   kind: "terminalPending"; operationId: string; attempts: number; nextAttemptAt: number;
   delivery?: "update" | "replace";
 };
-type CardState =
-  | { kind: "awaitingParent" }
-  | { kind: "creating" }
-  | { kind: "open" }
-  | { kind: "flushing" }
-  | TerminalEdit
-  | { kind: "closed" };
+type CardState = { kind: "open" } | TerminalEdit | { kind: "closed" };
 
 interface ChildCard {
   state: CardState;
@@ -79,6 +73,22 @@ function cardKey(accountId: string, runId: string): string {
   return JSON.stringify([accountId, runId]);
 }
 
+function formatCardContent(child: ChildRunInfo, cfg: SlackConfig, ended: boolean, milestone?: string, operation?: string) {
+  const title = boundedText(child.label || "Background task", cfg.taskCardTitleMaxChars);
+  const elapsed = elapsedTime(child.startedAt, child.endedAt ?? Date.now());
+  const activity = `${ended ? "Finished" : operation ?? "Working"} (${elapsed})`;
+  const bodyLimit = cfg.taskCardBodyMaxChars;
+  const milestoneLimit = bodyLimit - activity.length - " · ".length;
+  const details = milestone && (!bodyLimit || milestoneLimit > 0)
+    ? `${boundedText(milestone, bodyLimit ? milestoneLimit : 0)} · ${activity}`
+    : boundedText(activity, bodyLimit);
+  const outcome = ended ? (child.status === "completed" ? child.resultText : child.error || "Stopped") : undefined;
+  const output = outcome ? boundedText(boundedText(stripBasicMarkdown(outcome).trim(), cfg.taskCardOutputMaxChars), bodyLimit) : "";
+  const heading = `${title} — ${child.status === "killed" ? "cancelled" : child.status}`;
+  const lines = [heading, details, output].filter(Boolean);
+  return { title, details, output, text: lines.join("\n"), sections: lines.map(plainSection) as SlackBlocks };
+}
+
 async function retryTerminalUpdate(send: () => Promise<void>, signal: AbortSignal, edit: TerminalEdit, maxAttempts: number): Promise<void> {
   // A fixed timestamp is safe to retry even if Slack applied the edit and lost the receipt.
   for (;;) {
@@ -119,20 +129,20 @@ export class ChildCardPresenter {
   // Suppress re-creates without retaining the child or its Slack client.
   private readonly closedCards = new Map<string, { ended: boolean }>();
   private readonly waitingForParent = new Map<string, Promise<void>>();
+  private readonly client = createSignalClient();
   private phase: "active" | "reconnecting" | "stopping" = "active";
 
-  constructor(private readonly host: OodaHostContext, private readonly clients: () => SlackWriteClients,
+  constructor(private readonly host: OodaHostContext, private readonly clients: () => SlackPosting,
     private readonly terminalSignal: () => AbortSignal) {}
 
-  beginParent(sessionId: string) {
+  beginParent(sessionId: string): () => void {
     let resolve!: () => void;
     const promise = new Promise<void>((done) => { resolve = done; });
     this.waitingForParent.set(sessionId, promise);
-    const close = () => {
+    return () => {
       resolve();
       if (this.waitingForParent.get(sessionId) === promise) this.waitingForParent.delete(sessionId);
     };
-    return { confirm: close, close };
   }
 
   prepareToStop(reconnecting: boolean) {
@@ -232,7 +242,7 @@ export class ChildCardPresenter {
     if (event.type === "spawned" && (!acceptingNewCards || existing)) return;
     if (existing?.state.kind === "terminalPending" || (!existing && !child.cardMessageId && !acceptingNewCards)) return;
     const card: ChildCard = existing ?? {
-      state: { kind: "awaitingParent" }, postToken: clients.postWeb.token ?? cfg.botToken, accountId: cfg.accountId,
+      state: { kind: "open" }, postToken: clients.postWeb.token ?? cfg.botToken, accountId: cfg.accountId,
       child, slot: new SlackMessageSlot(), revision: 0, lastFlushAt: 0,
     };
     card.child = child;
@@ -298,15 +308,11 @@ export class ChildCardPresenter {
         if (terminal ? (this.terminalSignal().aborted || (creating && signal.aborted))
           : (signal.aborted || !card.pending || this.waitForRoutine(card))) return;
         card.pending = undefined;
-        if (!terminal) card.state = { kind: creating ? "creating" : "flushing" };
         const result = await this.render(card, signal, terminal);
         card.lastFlushAt = Date.now();
         if (result === "interrupted") return;
         if (result === "lost" || card.slot.uncertain) return this.close(card, true);
         if (terminal) return this.close(card);
-        if (card.state.kind !== "terminalPending") {
-          card.state = { kind: card.slot.empty ? "awaitingParent" : "open" };
-        }
       }
     } finally {
       card.inFlight = undefined;
@@ -346,19 +352,7 @@ export class ChildCardPresenter {
     if (!child.channelId || child.accountId !== accountId || accountId !== cfg.accountId) return;
     const target = { channelId: child.channelId, threadId: child.threadId, accountId: child.accountId };
     const source = { sessionId: child.parentSessionId, runId: child.runId };
-    const title = boundedText(child.label || "Background task", cfg.taskCardTitleMaxChars);
-    const elapsed = elapsedTime(child.startedAt, child.endedAt ?? Date.now());
-    const activity = `${ended ? "Finished" : operation ?? "Working"} (${elapsed})`;
-    const bodyLimit = cfg.taskCardBodyMaxChars;
-    const milestoneLimit = bodyLimit - activity.length - " · ".length;
-    const details = milestone && (!bodyLimit || milestoneLimit > 0)
-      ? `${boundedText(milestone, bodyLimit ? milestoneLimit : 0)} · ${activity}`
-      : boundedText(activity, bodyLimit);
-    const outcome = ended ? (child.status === "completed" ? child.resultText : child.error || "Stopped") : undefined;
-    const output = outcome ? boundedText(boundedText(stripBasicMarkdown(outcome).trim(), cfg.taskCardOutputMaxChars), bodyLimit) : "";
-    const heading = `${title} — ${child.status === "killed" ? "cancelled" : child.status}`;
-    const text = [heading, details, output].filter(Boolean).join("\n");
-    const sections: SlackBlocks = [heading, details, output].filter(Boolean).map(plainSection);
+    const { title, details, output, text, sections } = formatCardContent(child, cfg, ended, milestone, operation);
     const style = card.fallbackSections ? "section" : cfg.subagentCardStyle;
     let task: TaskCardBlock | undefined;
     const sendWithFallback = async <T>(send: (blocks: SlackBlocks) => Promise<T>, writeSignal: AbortSignal): Promise<T> => {
@@ -388,8 +382,7 @@ export class ChildCardPresenter {
       }
     };
     const lifecycle = terminal ? terminalSignal : signal;
-    const editSignal = () => cfg.subagentCardEditTimeoutMs
-      ? AbortSignal.any([lifecycle, AbortSignal.timeout(cfg.subagentCardEditTimeoutMs)]) : lifecycle;
+    const editSignal = () => withTimeoutSignal(cfg.subagentCardEditTimeoutMs, lifecycle);
     if (terminal && terminal.delivery !== "update" && card.slot.unconfirmedEdit) terminal.delivery = "replace";
     const replacing = terminal?.delivery === "replace";
     let action: "post" | "update" | "delete" = "post";
@@ -401,10 +394,9 @@ export class ChildCardPresenter {
         await card.slot.delete(async (ts) => {
           messageId = ts;
           const deleteSignal = editSignal();
-          deleteSignal.throwIfAborted();
-          const postWeb = postClient(postToken, () => deleteSignal);
-          await writeSlack(this.host, source, target, "delete", () =>
-            postWeb.chat.delete({ channel: target.channelId, ts }), ts, deleteSignal);
+          await this.client.run(postToken, deleteSignal, (postWeb) =>
+            writeSlack(this.host, source, target, "delete", () =>
+              postWeb.chat.delete({ channel: target.channelId, ts }), ts, deleteSignal));
         });
         if (lifecycle.aborted) return "interrupted";
         action = "post";
@@ -412,20 +404,18 @@ export class ChildCardPresenter {
       }
       const postSignal = replacing ? lifecycle : signal;
       const result = await card.slot.render(`${style}\n${text}`, {
-        post: (operationId) => {
-          const postWeb = postClient(postToken, () => postSignal);
-          return sendWithFallback(async (blocks) => (await postSlack(this.host, { postWeb, cfg, signal: postSignal },
-            target, text, blocks, { ...source, operationId }, undefined, postSignal)).ts!, postSignal);
-        },
+        post: (operationId) => sendWithFallback((blocks) =>
+          this.client.run(postToken, postSignal, async (postWeb) => (await postSlack(this.host, { postWeb, cfg, signal: postSignal },
+            target, text, blocks, { ...source, operationId }, undefined, postSignal)).ts!), postSignal),
         update: async (ts) => {
           action = "update";
           messageId = ts;
           if (terminal) terminal.delivery = "update";
           const send = async (): Promise<void> => {
             const updateSignal = editSignal();
-            const postWeb = postClient(postToken, () => updateSignal);
-            await sendWithFallback((blocks) => writeSlack(this.host, { ...source, operationId: terminal?.operationId }, target, "update", () =>
-              postWeb.chat.update({ channel: target.channelId, ts, text, blocks }), ts, updateSignal), updateSignal);
+            await sendWithFallback((blocks) => this.client.run(postToken, updateSignal, (postWeb) =>
+              writeSlack(this.host, { ...source, operationId: terminal?.operationId }, target, "update", () =>
+                postWeb.chat.update({ channel: target.channelId, ts, text, blocks }), ts, updateSignal)), updateSignal);
           };
           if (terminal) await retryTerminalUpdate(send, terminalSignal, terminal, cfg.subagentCardTerminalMaxAttempts);
           else await send();

@@ -1,7 +1,6 @@
-import { AsyncLocalStorage } from "node:async_hooks";
-import { ErrorCode, WebClient, type UsersInfoResponse } from "@slack/web-api";
+import type { UsersInfoResponse, WebClient } from "@slack/web-api";
 import { raceAbort } from "@unblocklabs/ooda-sdk";
-import { slackError } from "./outbound.js";
+import { createSignalClient, isRateLimited, slackError } from "./outbound.js";
 
 interface SlackDirectoryUser {
   id: string;
@@ -38,30 +37,13 @@ function normalizeUser(user?: UsersInfoResponse["user"]): SlackDirectoryUser | n
 }
 
 export function createSlackDirectory(context: () => { token: string; shutdown: AbortSignal }) {
-  const requestSignal = new AsyncLocalStorage<AbortSignal>();
-  let web: WebClient | undefined;
+  const signalClient = createSignalClient();
 
   async function callDirectory<T>(method: "users.list" | "users.info", call: (client: WebClient) => Promise<T>, caller?: AbortSignal) {
     const { token, shutdown } = context();
     const signal = caller ? AbortSignal.any([caller, shutdown]) : shutdown;
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-    if (!web || web.token !== token) {
-      web = new WebClient(token, {
-        retryConfig: { retries: 0 },
-        rejectRateLimitedCalls: true,
-        // Slack's queue starts waiting jobs in the previous job's async context.
-        maxRequestConcurrency: Infinity,
-        requestInterceptor: (request) => {
-          const signal = requestSignal.getStore();
-          if (!signal) throw new Error("Missing Slack directory request signal");
-          return { ...request, signal };
-        },
-      });
-    }
-    const client = web;
-    return raceAbort(requestSignal.run(signal, () => call(client)).catch((error: unknown) => {
-      const code = typeof error === "object" && error !== null && "code" in error && error.code === ErrorCode.RateLimitedError
-        ? "ratelimited" : slackError(error);
+    return raceAbort(signalClient.run(token, signal, call).catch((error: unknown) => {
+      const code = isRateLimited(error) ? "ratelimited" : slackError(error);
       if (method === "users.info" && code === "user_not_found") return null;
       throw new Error(`Slack ${method} failed${code ? `: ${code}` : ""}`);
     }), signal);

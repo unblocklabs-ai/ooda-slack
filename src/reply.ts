@@ -1,6 +1,6 @@
 import { isSilentReply, SILENT_SENTINELS, startTimer } from "@unblocklabs/ooda-sdk";
 import type { TurnEvent } from "@unblocklabs/ooda-sdk";
-import { boundedText, isDefiniteCreateRejection, slackError, splitSlackText } from "./outbound.js";
+import { boundedText, isDefiniteCreateRejection, slackError, splitSlackText, withTimeoutSignal } from "./outbound.js";
 import { SlackMessageSlot } from "./slot.js";
 import type { ReplyWriter } from "./writer.js";
 
@@ -21,16 +21,16 @@ function looksLikeSilentPrefix(text: string, lane?: string): boolean {
     || ((lane === "cron" || lane === "heartbeat") && SILENT_SENTINELS.HEARTBEAT_OK.startsWith(token));
 }
 
-export type ToolCounts = Map<string, { done: number; failed: number }>;
+type ToolCounts = Map<string, { done: number; failed: number }>;
 
-export function countTool(tools: ToolCounts, name: string, isError?: boolean): void {
+function countTool(tools: ToolCounts, name: string, isError?: boolean): void {
   const count = tools.get(name) ?? { done: 0, failed: 0 };
   count.done++;
   if (isError) count.failed++;
   tools.set(name, count);
 }
 
-export function toolCounts(tools: ToolCounts): string {
+function toolCounts(tools: ToolCounts): string {
   return Array.from(tools, ([name, { done, failed }]) => `${name} ×${done}${failed ? ` (${failed} failed)` : ""}`).join(" · ");
 }
 
@@ -95,8 +95,7 @@ export class SlackReply {
   }
 
   private flushSignal(): AbortSignal {
-    const shutdown = this.writer.shutdownSignal;
-    return this.cfg.replyFlushTimeoutMs ? AbortSignal.any([shutdown, AbortSignal.timeout(this.cfg.replyFlushTimeoutMs)]) : shutdown;
+    return withTimeoutSignal(this.cfg.replyFlushTimeoutMs, this.writer.shutdownSignal);
   }
 
   private async flush(signal: AbortSignal): Promise<void> {
@@ -151,32 +150,30 @@ export class SlackReply {
     if (await this.finishNative(final)) await this.render(final, this.writer.shutdownSignal, true);
   }
 
+  private async stopNative(stream: NativeStream, text: string): Promise<boolean> {
+    const rewritten = !text.startsWith(this.buffer.slice(0, stream.offset));
+    if (!text || (rewritten && !stream.ts)) return false;
+    if (!rewritten) await this.appendNative(stream, text, this.flushSignal());
+    if (this.delivery.kind !== "native") return false;
+    let ts: string | undefined;
+    try {
+      const result = await this.writer.streamWrite(this.flushSignal(), () => stream.streamer.stop());
+      ts = result.ts ?? result.message?.ts ?? stream.streamer.ts;
+      if (!result.ok || !ts) throw new Error("Slack stopStream did not confirm a message timestamp");
+    } catch (error) {
+      this.failNative(stream, error, "stop");
+      return false;
+    }
+    this.writer.confirmVisible();
+    // Native streams are append-only; a rewrite must succeed before we commit the final reply.
+    if (rewritten) await this.completeNativeEdit(stream, ts, text);
+    else stream.record("committed", ts);
+    return true;
+  }
+
   /** Returns true only when a replacement legacy create is safe. */
   private async finishNative(text: string): Promise<boolean> {
-    if (this.delivery.kind === "native") {
-      const { stream } = this.delivery;
-      const rewritten = !text.startsWith(this.buffer.slice(0, stream.offset));
-      if (text && (!rewritten || stream.ts)) {
-        if (!rewritten) await this.appendNative(stream, text, this.flushSignal());
-        if (this.delivery.kind === "native") {
-          let ts: string | undefined;
-          try {
-            const result = await this.writer.streamWrite(this.flushSignal(), () => stream.streamer.stop());
-            ts = result.ts ?? result.message?.ts ?? stream.streamer.ts;
-            if (!result.ok || !ts) throw new Error("Slack stopStream did not confirm a message timestamp");
-          } catch (error) {
-            this.failNative(stream, error, "stop");
-          }
-          if (this.delivery.kind === "native" && ts) {
-            this.writer.confirmVisible();
-            // Native streams are append-only; a rewrite must succeed before we commit the final reply.
-            if (rewritten) await this.completeNativeEdit(stream, ts, text);
-            else stream.record("committed", ts);
-            return false;
-          }
-        }
-      }
-    }
+    if (this.delivery.kind === "native" && await this.stopNative(this.delivery.stream, text)) return false;
     const delivery = this.delivery;
     if (!("stream" in delivery)) return true;
     const { stream } = delivery;

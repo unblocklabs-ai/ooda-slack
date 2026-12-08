@@ -6,7 +6,7 @@ import type { SlackAdapter } from "./adapter.js";
 import type { SlackFile } from "./classify.js";
 import { expandHome } from "./config.js";
 import { downloadSlackFile } from "./files.js";
-import { boundedText, MAX_TEXT, parseSlackAddress, plainSection, slackBlocks, type SlackBlocks } from "./outbound.js";
+import { boundedText, MAX_TEXT, parseSlackAddress, plainSection, slackBlocks, withTimeoutSignal, type SlackBlocks } from "./outbound.js";
 
 const string: JsonSchemaObject = { type: "string" };
 const addressing = { channel: string, target: string, threadId: string, ts: string };
@@ -132,8 +132,7 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
             file = { name: get("name"), url_private_download: url };
           }
           if (!file) throw new Error(fileId ? "Slack did not return the file" : "fileId or url is required");
-          const timeout = cfg.toolDownloadTimeoutMs ? AbortSignal.timeout(cfg.toolDownloadTimeoutMs) : undefined;
-          const signal = ctx.signal && timeout ? AbortSignal.any([ctx.signal, timeout]) : ctx.signal ?? timeout;
+          const signal = withTimeoutSignal(cfg.toolDownloadTimeoutMs, ctx.signal);
           const { localPath, name, mimeType } = await downloadSlackFile(cfg, file, signal);
           return jsonResult({ localPath, name, mimeType });
         }

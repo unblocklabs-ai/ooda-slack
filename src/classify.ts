@@ -53,7 +53,7 @@ export function classifySlackEvent(
 ) {
   const route = routeSlackEvent(event, cfg, botUserId, botId);
   if (!route) return null;
-  const { requiresParticipatingThread, allowBots: _allowBots, ...inbound } = route;
+  const { requiresParticipatingThread, allowBots: _allowBots, initialHistoryLimit: _initialHistoryLimit, ...inbound } = route;
   const participatingThread = Boolean(event.thread_ts && hasThreadSession?.(inbound.sessionKey));
   return requiresParticipatingThread && !participatingThread ? null : { ...inbound, participatingThread };
 }
@@ -103,6 +103,9 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
     ? false
     : Boolean((rule?.allowSilentReply ?? defaults?.allowSilentReply ?? cfg.allowSilentReply) && !mentioned);
 
+  const initialHistoryLimit = event.thread_ts
+    ? (rule?.initialHistoryLimit ?? defaults?.initialHistoryLimit ?? cfg.initialHistoryLimit)
+    : 0;
   const principal: Principal = {
     medium: "slack", accountId: cfg.accountId, userId, channelId: event.channel, messageId: event.ts,
     threadId, chatType, isBot,
@@ -110,6 +113,6 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
   return {
     sessionKey, principal, prompt,
     firstReplyOnly: mode === "first" && !event.thread_ts,
-    mentioned, requiresParticipatingThread, allowSilentReply, allowBots,
+    mentioned, requiresParticipatingThread, allowSilentReply, allowBots, initialHistoryLimit,
   };
 }
