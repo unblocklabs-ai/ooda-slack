@@ -63,6 +63,8 @@ export interface SlackConfig {
   downloadsDir: string;
   downloadMaxBytes: number;
   toolDownloadTimeoutMs: number;
+  /** Pointer-first `message.ambient` signals for messages that do not dispatch a turn. `channels: []` = everywhere. */
+  observeAmbient: { enabled: boolean; channels: string[]; storeText: boolean };
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -105,6 +107,7 @@ const policies = ["open", "allowlist", "disabled"] as const;
 
 export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: string): SlackConfig {
   const chatTypes = record(raw.replyToModeByChatType);
+  const ambient = record(raw.observeAmbient);
   const number = (field: string, fallback: number, max?: number, fractional?: boolean) =>
     budget(raw[field] ?? fallback, field, max, fractional);
   const timer = (field: string, fallback: number) => number(field, fallback, MAX_TIMER_MS);
@@ -170,5 +173,21 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     downloadsDir: resolve(stateDir, expandHome(string(raw.downloadsDir) ?? "slack-downloads")),
     downloadMaxBytes: number("downloadMaxBytes", 25 * 1024 * 1024),
     toolDownloadTimeoutMs: timer("toolDownloadTimeoutMs", 30_000),
+    observeAmbient: {
+      enabled: boolean(ambient.enabled) ?? false,
+      channels: parseAmbientChannels(ambient.channels),
+      storeText: boolean(ambient.storeText) ?? false,
+    },
   };
+}
+
+function parseAmbientChannels(value: unknown): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error("observeAmbient.channels must be an array of non-empty channel IDs");
+  return value.map((item) => {
+    if (typeof item !== "string" || !item.trim()) {
+      throw new Error("observeAmbient.channels must contain only non-empty strings");
+    }
+    return item.trim();
+  });
 }

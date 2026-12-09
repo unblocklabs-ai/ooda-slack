@@ -7,7 +7,7 @@ import type {
   MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
 } from "@unblocklabs/ooda-sdk";
 import { ChildCardPresenter } from "./cards.js";
-import { routeSlackEvent, slackSenderWorkspace, slackSessionKey, type SlackInboundEvent } from "./classify.js";
+import { ambientSlackEvent, routeSlackEvent, slackSenderWorkspace, slackSessionKey, type SlackInboundEvent } from "./classify.js";
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
@@ -256,6 +256,7 @@ export class SlackAdapter implements OodaMedium {
     const inbound = bot && routeSlackEvent(event, cfg, bot.userId, bot.botId);
     if (!inbound) {
       await ack();
+      if (bot) this.observeAmbient(cfg, bot, event, body);
       return;
     }
     const {
@@ -280,6 +281,7 @@ export class SlackAdapter implements OodaMedium {
       const session = (requiresParticipatingThread || historyLimit > 0) && this.host.transcripts.getSessionByKey(sessionKey);
       if (requiresParticipatingThread && !session) {
         await ack();
+        this.observeAmbient(cfg, bot, event, body);
         return;
       }
       const [enriched, history] = await Promise.all([
@@ -346,6 +348,38 @@ export class SlackAdapter implements OodaMedium {
         }
       }));
     });
+  }
+
+  // Fire-and-forget after ACK: a Signal Bus failure is logged and never reaches Socket Mode.
+  private observeAmbient(cfg: SlackConfig, bot: NonNullable<SlackAdapter["bot"]>, event: SlackInboundEvent, body: SocketEnvelope["body"]): void {
+    const signals = this.host.signals;
+    const ambient = signals && ambientSlackEvent(event, cfg, bot.userId, bot.botId);
+    if (!ambient) return;
+    void this.track((async () => {
+      const user = event.user?.trim() ? await this.lookupUser(cfg, ambient.userId) : null;
+      if (user?.isBot && !ambient.allowBots) return;
+      const shared = body?.is_ext_shared_channel;
+      if (shared === true && slackSenderWorkspace(event, shared, bot.teamId, user?.teamId) === undefined) return;
+      const { channel: channelId, ts, thread_ts: threadTs } = event;
+      const thread = threadTs ? { threadId: threadTs } : {};
+      const occurredAt = Number(ts) * 1000;
+      await signals.emit({
+        source: "ooda-slack",
+        kind: "message.ambient",
+        key: `slack:${channelId}`,
+        dedupeKey: `slack:${encodeURIComponent(cfg.accountId)}:${channelId}:${ts}`,
+        actor: ambient.userId,
+        ...(Number.isFinite(occurredAt) && { ts: Math.floor(occurredAt) }),
+        audience: { scope: "channel", medium: "slack", accountId: cfg.accountId, channelId, ...thread },
+        pointer: { medium: "slack", channelId, ...thread, messageId: ts },
+        payload: {
+          channelId, ...(threadTs && { threadTs }), ts, userId: ambient.userId, chatType: ambient.chatType,
+          hasFiles: Boolean(event.files?.length), ...(cfg.observeAmbient.storeText && { text: event.text ?? "" }),
+        },
+        summary: "Ambient Slack message",
+        selfCaused: false,
+      });
+    })(), "Slack ambient signal could not be emitted");
   }
 
   private async enrich(cfg: SlackConfig, event: SlackInboundEvent, allowBots: boolean) {

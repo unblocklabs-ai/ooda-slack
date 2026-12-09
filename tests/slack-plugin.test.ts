@@ -12,7 +12,7 @@ import { ErrorCode, WebClient, type WebAPICallResult, type WebAPIRateLimitedErro
 import { MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
-  OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, ToolCallContext,
+  OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, SignalInput, ToolCallContext,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig, type SlackDirectory } from "@unblocklabs/ooda-slack";
 import { SlackMessageSlot } from "../dist/slot.js";
@@ -246,6 +246,102 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
       await registered[0].onConfigReload({ ...host.pluginConfig, ...next });
     },
   };
+}
+
+// Turn routing requires a mention, so plain channel chatter is ambient. `emit` replaces the recording bus.
+function ambient(t: TestContext, observeAmbient?: Record<string, unknown>, settings: Record<string, unknown> = {}, emit?: () => never) {
+  const f = fixture(t, { requireMention: true, observeAmbient, ...settings });
+  const signals: SignalInput[] = [];
+  Object.assign(f.host, { signals: { emit: emit ?? (async (input: SignalInput) => { signals.push(input); return { deduplicated: false }; }) } });
+  // stop() drains tracked fire-and-forget work, so "nothing emitted" cannot race a late signal.
+  return Object.assign(f, { signals, settle: () => f.medium.stop() });
+}
+
+test("ambient observation is off by default: no config change, no signal", async (t) => {
+  assert.deepEqual(normalizeSlackConfig({}, stateDir).observeAmbient, { enabled: false, channels: [], storeText: false });
+  const f = ambient(t);
+  await f.start();
+  await f.emit(event("1.0", { text: "plain chatter" }));
+  await f.settle();
+  assert.deepEqual(f.signals, []);
+});
+
+test("un-addressed channel and thread messages emit pointer-only ambient signals with stable dedupe keys", async (t) => {
+  const f = ambient(t, { enabled: true });
+  await f.start();
+  const secret = "acquisition target is Initech";
+  const root = "1725550000.000001";
+  const reply = "1725550000.000002";
+  const rootEvent = event(root, { text: secret, files: [{ id: "F1", name: `${secret}.pdf` }] });
+  await f.emit(rootEvent);
+  await f.emit(event(reply, { thread_ts: root, text: secret }));
+  await f.emit(event("1725550000.000003", { text: "<@UBOT> hi" }));
+  await f.emit(rootEvent, false, 1);
+  await until(() => f.dispatches.length === 1 && f.signals.length === 3);
+  await f.settle();
+  const base = { source: "ooda-slack", kind: "message.ambient", key: "slack:C123", actor: "U123", summary: "Ambient Slack message", selfCaused: false };
+  const scope = { medium: "slack", channelId: "C123" };
+  const byTs = new Map(f.signals.map((signal) => [signal.pointer?.messageId, signal]));
+  assert.deepEqual(byTs.get(root), {
+    ...base, dedupeKey: `slack:default:C123:${root}`, ts: 1725550000000,
+    audience: { scope: "channel", ...scope, accountId: "default" },
+    pointer: { ...scope, messageId: root },
+    payload: { channelId: "C123", ts: root, userId: "U123", chatType: "channel", hasFiles: true },
+  });
+  assert.deepEqual(byTs.get(reply), {
+    ...base, dedupeKey: `slack:default:C123:${reply}`, ts: 1725550000000,
+    audience: { scope: "channel", ...scope, accountId: "default", threadId: root },
+    pointer: { ...scope, threadId: root, messageId: reply },
+    payload: { channelId: "C123", threadTs: root, ts: reply, userId: "U123", chatType: "channel", hasFiles: false },
+  });
+  assert.deepEqual(f.signals.map(({ dedupeKey }) => dedupeKey).sort(),
+    [`slack:default:C123:${root}`, `slack:default:C123:${root}`, `slack:default:C123:${reply}`]);
+  assert.ok(!JSON.stringify(f.signals).includes("Initech"));
+});
+
+test("storeText adds the message text, and a non-empty channel list restricts observation", async (t) => {
+  const f = ambient(t, { enabled: true, channels: ["C_OBS"], storeText: true });
+  await f.start();
+  await f.emit(event("1.0", { channel: "C123", text: "elsewhere" }));
+  await f.emit(event("2.0", { channel: "C_OBS", text: "ship it Friday" }));
+  await f.settle();
+  assert.deepEqual(f.signals.map(({ pointer, payload }) => [pointer?.channelId, payload?.text]), [["C_OBS", "ship it Friday"]]);
+});
+
+test("ambient observation ignores self echoes, bots, edits, DMs and unverified Slack Connect senders", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const f = ambient(t, { enabled: true }, { dmPolicy: "allowlist", userLookupCacheMs: 0 });
+  f.controls.slack = async (method, { user }) => {
+    if (method !== "users.info") return;
+    if (user === "UEXT") throw slackPlatformError("user_not_found");
+    if (user === "UDIRBOT") return { ok: true, user: { id: user, is_bot: true } };
+  };
+  await f.start();
+  const shared = { is_ext_shared_channel: true };
+  await f.emit(event("1.0", { user: "UBOT" }));
+  await f.emit(event("2.0", { user: undefined, bot_id: "BSELF", subtype: "bot_message" }));
+  await f.emit(event("3.0", { user: undefined, bot_id: "BOTHER", subtype: "bot_message" }));
+  await f.emit(event("4.0", { user: "UDIRBOT" }));
+  await f.emit(event("5.0", { subtype: "message_changed" }));
+  await f.emit(event("6.0", { channel: "D123", user: "UNLISTED" }));
+  await f.emit(event("7.0", { user: "UEXT", team: "TWORKSPACE", source_team: "TWORKSPACE" }), false, 0, shared);
+  await f.emit(event("8.0", { user: "UEXT", user_team: "TEXTERNAL" }), false, 0, shared);
+  await f.settle();
+  assert.deepEqual(f.signals.map(({ actor, pointer }) => [actor, pointer?.messageId]), [["UEXT", "8.0"]]);
+  assert.equal(f.dispatches.length, 0);
+});
+
+for (const [name, emit] of [["absent", undefined], ["throwing", () => { throw new Error("bus down"); }]] as const) {
+  test(`an ${name} Signal Bus never disrupts Socket Mode ingress`, async (t) => {
+    const f = ambient(t, { enabled: true }, {}, emit);
+    if (!emit) Reflect.deleteProperty(f.host, "signals");
+    await f.start();
+    await f.emit(event("1.0", { text: "plain chatter" }));
+    await f.emit(event("2.0", { text: "<@UBOT> still here" }));
+    await until(() => f.dispatches.length === 1);
+    await f.settle();
+    assert.deepEqual(f.warnings, emit ? ["Slack ambient signal could not be emitted"] : []);
+  });
 }
 
 test("SDK 1.3 host without capability registration commits before ACK and dedupes message/app_mention", async (t) => {
@@ -1690,7 +1786,7 @@ test("a 20-event tool burst updates one card at the default cadence, with one ed
     assert.doesNotMatch(JSON.stringify(updates()[1].args), /secret|codemode/);
 
     await publish({ ...progress, toolName: "read", durationMs: 3, isError: false });
-    const toolEnd = { ...progress, activityKind: "tool_end", toolName: "web_search", statusText: "tool trace" };
+    const toolEnd = { ...progress, activityKind: "tool_end" as const, toolName: "web_search", statusText: "tool trace" };
     await publish(toolEnd);
     await publish({ ...progress, toolName: "codemode", durationMs: 20, isError: false });
     t.mock.timers.tick(20_000);
@@ -1703,7 +1799,7 @@ test("a 20-event tool burst updates one card at the default cadence, with one ed
     assert.equal(updates().length, 3);
     assert.match(String(updates()[2].args.text), /Slice verified · Searched the web \(4m 52s\)/);
 
-    const toolStart = { ...progress, activityKind: "tool_start", toolName: "private-tool", statusText: "private-tool input" };
+    const toolStart = { ...progress, activityKind: "tool_start" as const, toolName: "private-tool", statusText: "private-tool input" };
     await publish(toolStart);
     await publish({ ...progress, statusText: "Unclassified runner status" });
     assert.equal(updates().length, 3, "structured tool starts are routine, not milestones");
@@ -1735,7 +1831,7 @@ test("milestones and terminal cards bypass a pending cadence timer without overl
     const hold = gate();
     f.controls.slack = async (method) => { if (method === "chat.update" && updates().length === before + 1) await hold.promise; };
     try {
-      const activity = { ...progress, activityKind: "milestone", statusText: "[verify] Checking the result" };
+      const activity = { ...progress, activityKind: "milestone" as const, statusText: "[verify] Checking the result" };
       const milestone = publish(activity);
       await new Promise<void>((resolve) => setImmediate(resolve));
       assert.equal(updates().length, before + 1, "milestone must write without advancing the clock");
@@ -3104,4 +3200,10 @@ test("participating thread wakes without re-tagging and NO_REPLY stays completel
   await f.medium.stop();
   assert.equal(f.dispatches.length, 3);
   assert.equal(streamFactory.mock.callCount(), 0, "silent and single-shot replies must not construct a stream");
+});
+
+test("observeAmbient.channels rejects malformed values instead of silently widening to all channels", () => {
+  for (const bad of ["C_OBS", [123], [""], [" "], { C_OBS: true }]) {
+    assert.throws(() => normalizeSlackConfig({ observeAmbient: { enabled: true, channels: bad } }, "/tmp"), /observeAmbient\.channels/);
+  }
 });

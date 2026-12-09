@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-slack",
-  "version": "0.0.8",
+  "version": "0.0.9",
   "description": "Slack Socket Mode medium plugin for OODA Harness with native AI streaming, task_card progress, and durable ingress",
   "license": "MIT",
   "type": "module",
@@ -43,7 +43,7 @@
   "dependencies": {
     "@slack/socket-mode": "^2.0.5",
     "@slack/web-api": "^7.15.0",
-    "@unblocklabs/ooda-sdk": ">=0.0.1 <1.0.0"
+    "@unblocklabs/ooda-sdk": "^0.0.24"
   },
   "devDependencies": {
     "@types/node": "22.20.5",

@@ -58,8 +58,8 @@ export function classifySlackEvent(
   return requiresParticipatingThread && !participatingThread ? null : { ...inbound, participatingThread };
 }
 
-export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
-  if (event.type !== "message" && event.type !== "app_mention") return null;
+// Sender and place gates shared by turn routing and ambient observation. Never admits the bot's own echoes.
+function slackOrigin(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
   const senderUser = event.user?.trim();
   const senderBot = event.bot_id?.trim() || event.bot_profile?.id?.trim();
   const userId = senderUser || senderBot;
@@ -77,6 +77,28 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
 
   const policy = chatType === "direct" ? cfg.dmPolicy : cfg.groupPolicy;
   if (policy === "disabled" || (rule?.enabled ?? defaults?.enabled) === false) return null;
+  return { userId, chatType, rule, defaults, isBot, allowBots, policy };
+}
+
+/**
+ * A message the bot may hear but was not asked to act on. Observation is not command: the opted-in
+ * channel list replaces the turn allowlists, but DMs (always addressed) and @mentions never qualify.
+ */
+export function ambientSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
+  const { enabled, channels } = cfg.observeAmbient;
+  if (!enabled || event.type !== "message" || event.text?.includes(`<@${botUserId}>`)) return null;
+  if (channels.length && !channels.includes(event.channel)) return null;
+  const origin = slackOrigin(event, cfg, botUserId, botId);
+  if (!origin || origin.chatType === "direct") return null;
+  const { userId, chatType, allowBots } = origin;
+  return { userId, chatType, allowBots };
+}
+
+export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
+  if (event.type !== "message" && event.type !== "app_mention") return null;
+  const origin = slackOrigin(event, cfg, botUserId, botId);
+  if (!origin) return null;
+  const { userId, chatType, rule, defaults, isBot, allowBots, policy } = origin;
   if (policy === "allowlist" && chatType !== "direct" && !rule && defaults?.enabled !== true) return null;
   const allowFrom = rule?.allowFrom ?? defaults?.allowFrom ?? (policy === "allowlist"
     && (chatType === "direct" || cfg.allowFrom.length) ? cfg.allowFrom : undefined);
