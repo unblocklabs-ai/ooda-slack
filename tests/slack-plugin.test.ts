@@ -3207,3 +3207,20 @@ test("observeAmbient.channels rejects malformed values instead of silently widen
     assert.throws(() => normalizeSlackConfig({ observeAmbient: { enabled: true, channels: bad } }, "/tmp"), /observeAmbient\.channels/);
   }
 });
+
+test("a bare @mention inside a thread wakes the bot with thread history instead of dropping the message", async (t) => {
+  const f = fixture(t, { requireMention: true, initialHistoryLimit: 10 });
+  f.controls.slack = async (method) => {
+    if (method === "conversations.replies") {
+      return { ok: true, messages: [{ ts: "1.0", user: "U_FRED", text: "Hey Bill, please run this task" }, { ts: "2.0", user: "U123", text: "<@UBOT>" }] };
+    }
+  };
+  await f.start();
+  await f.emit(event("1.0", { text: "<@UBOT>" }));
+  assert.equal(f.dispatches.length, 0, "a bare top-level @mention with no thread context is still ignored");
+  await f.emit(event("2.0", { thread_ts: "1.0", text: "<@UBOT>" }));
+  await until(() => f.dispatches.length === 1);
+  await f.medium.stop();
+  assert.match(f.dispatches[0].prompt, /<slack_thread_history>[\s\S]*Hey Bill, please run this task/);
+  assert.match(f.dispatches[0].prompt, /\[Mentioned in thread\]/);
+});

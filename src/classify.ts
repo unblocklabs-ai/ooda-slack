@@ -118,7 +118,8 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
   const requiresParticipatingThread = requireMention && !mentioned;
   if (requiresParticipatingThread && (!event.thread_ts || !wakeOnParticipatingThread)) return null;
 
-  const prompt = text.replaceAll(` ${mention} `, " ").replaceAll(mention, "").trim();
+  const stripped = text.replaceAll(` ${mention} `, " ").replaceAll(mention, "").trim();
+  const prompt = stripped || (mentioned && event.thread_ts ? "[Mentioned in thread]" : "");
   if (!prompt && !event.files?.length) return null;
 
   const allowSilentReply = chatType === "direct"
