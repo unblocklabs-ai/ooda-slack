@@ -778,7 +778,8 @@ test("numeric Slack config rejects bad budgets by field and preserves zero", () 
     ["subagentCardEditTimeoutMs", "-1"], ["subagentCardTerminalMaxAttempts", 1.5], ["replyFlushTimeoutMs", "-1"],
     ["toolDownloadTimeoutMs", Infinity], ["turnPresenceSec", NaN], ["streamBufferSize", -1],
     ["initialHistoryLimit", -1], ["downloadMaxBytes", -1], ["rateLimitMaxAttempts", 1.5],
-    ["nameCacheMax", -1], ["taskCardTitleMaxChars", -1], ["taskCardOutputMaxChars", -1], ["taskCardBodyMaxChars", -1],
+    ["nameCacheMax", -1], ["threadParticipationCacheMs", -1], ["threadParticipationCacheMax", -1], ["threadParticipationScanLimit", -1],
+    ["taskCardTitleMaxChars", -1], ["taskCardOutputMaxChars", -1], ["taskCardBodyMaxChars", -1],
   ] as const) {
     assert.throws(() => normalizeSlackConfig({ [field]: value }, stateDir), { name: "RangeError", message: new RegExp(field) });
     assert.equal(normalizeSlackConfig({ [field]: 0 }, stateDir)[field], 0);
@@ -3223,4 +3224,157 @@ test("a bare @mention inside a thread wakes the bot with thread history instead 
   await f.medium.stop();
   assert.match(f.dispatches[0].prompt, /<slack_thread_history>[\s\S]*Hey Bill, please run this task/);
   assert.match(f.dispatches[0].prompt, /\[Mentioned in thread\]/);
+});
+
+test("proactive bot-started thread wakes without mention, creates session, and labels bot messages in history", async (t) => {
+  const f = fixture(t, {
+    requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true,
+    initialHistoryLimit: 5, labelSenders: true,
+  });
+  t.mock.method(console, "warn", () => {});
+  f.controls.slack = async (method, args) => {
+    if (method === "users.info" && args.user === "UBOT") throw slackPlatformError("user_not_found");
+    if (method === "conversations.replies") {
+      return {
+        ok: true,
+        messages: [
+          { ts: "1.0", user: "UBOT", bot_profile: { id: "BSELF", name: "Helper Bot" }, text: "Daily digest is ready" },
+          { ts: "1.5", bot_id: "BOTHER", username: "Release Bot", text: "v1.2 deployed" },
+          { ts: "2.0", user: "U123", text: "looks good" },
+        ],
+      };
+    }
+  };
+  const cfg = normalizeSlackConfig({ ...config, requireMention: true, wakeOnParticipatingThread: true }, stateDir);
+  assert.equal(classifySlackEvent(event("2.0", { thread_ts: "1.0", parent_user_id: "UBOT" }), cfg, "UBOT")?.participatingThread, true);
+  assert.equal(classifySlackEvent(event("2.0", { thread_ts: "1.0", parent_user_id: "UBOT" }),
+    { ...cfg, wakeOnParticipatingThread: false }, "UBOT"), null);
+
+  await f.start();
+  await f.emit(event("2.0", { thread_ts: "1.0", parent_user_id: "UBOT", text: "looks good" }));
+  await f.medium.stop();
+
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:1.0");
+  assert.ok(f.host.transcripts.getSessionByKey("slack:channel:C123:thread:1.0"));
+  assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.replies").map(({ args }) => args), [
+    { channel: "C123", ts: "1.0", limit: 7 },
+  ]);
+  assert.match(
+    f.dispatches[0].prompt,
+    /^<slack_thread_history>\nHelper Bot: Daily digest is ready\nRelease Bot: v1\.2 deployed\n<\/slack_thread_history>\n\nFrom: Avery Lee \(U123\)\nlooks good\n\n\[Slack:.*NO_REPLY/,
+  );
+});
+
+test("proactive bot reply in another user's thread wakes via outbound tracker and reuses replies fallback without duplicate fetches", async (t) => {
+  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, initialHistoryLimit: 0, labelSenders: true });
+  f.controls.slack = async (method, args) => {
+    if (method !== "conversations.replies") return;
+    if (args.ts === "10.0") {
+      return { ok: true, messages: [{ ts: "10.0", user: "UOTHER", text: "unrelated thread" }] };
+    }
+    if (args.ts === "20.0") {
+      return {
+        ok: true,
+        messages: [
+          { ts: "20.0", user: "UOTHER", text: "anyone here?" },
+          { ts: "20.1", bot_id: "BSELF", bot_profile: { id: "BSELF", name: "Helper Bot" }, text: "proactive alert" },
+          { ts: "20.2", user: "U123", text: "thanks!" },
+        ],
+      };
+    }
+  };
+  const replyCalls = (ts: string) => f.calls.filter(({ method, args }) => method === "conversations.replies" && args.ts === ts);
+  await f.start();
+
+  // 1. Thread 10.0 starts as a negative miss, then bot proactively delivers into it -> invalidates miss and hits 0-API fast path
+  await f.emit(event("10.1", { thread_ts: "10.0", parent_user_id: "UOTHER", text: "before bot joined" }));
+  assert.equal(f.dispatches.length, 0);
+  assert.equal(replyCalls("10.0").length, 1);
+
+  await f.medium.deliver({ channelId: "C123", threadId: "10.0" }, "jumping in");
+  await f.emit(event("10.2", { thread_ts: "10.0", parent_user_id: "UOTHER", text: "after bot joined" }));
+  await until(() => f.dispatches.length === 1);
+  assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:10.0");
+  assert.equal(replyCalls("10.0").length, 1, "outbound tracker must wake without calling conversations.replies again");
+
+  // 2. Thread 20.0 has an external/pre-restart bot reply -> fallback fetches conversations.replies ONCE and reuses it for thread history
+  await f.reload({ initialHistoryLimit: 5 });
+  await f.emit(event("20.2", { thread_ts: "20.0", parent_user_id: "UOTHER", text: "thanks!" }));
+  await f.emit(event("20.3", { thread_ts: "20.0", parent_user_id: "UOTHER", text: "one more thing" }));
+  await f.medium.stop();
+
+  assert.equal(replyCalls("20.0").length, 1, "fallback check and thread history must share one conversations.replies call");
+  assert.equal(f.dispatches.length, 3);
+  assert.equal(f.dispatches[1].sessionKey, "slack:channel:C123:thread:20.0");
+  assert.equal(
+    f.dispatches[1].prompt,
+    "<slack_thread_history>\nAvery Lee: anyone here?\nHelper Bot: proactive alert\n</slack_thread_history>\n\nFrom: Avery Lee (U123)\nthanks!",
+  );
+  assert.equal(f.dispatches[2].prompt, "From: Avery Lee (U123)\none more thing");
+});
+
+test("unrelated threads isolate participation probes, retry transient errors, and cache misses and permanent errors", async (t) => {
+  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, threadParticipationCacheMs: 60_000 });
+  t.mock.timers.enable({ apis: ["Date"] });
+  let mode: "transient" | "permanent" | "miss" = "transient";
+  f.controls.slack = async (method) => {
+    if (method !== "conversations.replies") return;
+    if (mode === "transient") throw slackPlatformError("internal_error");
+    if (mode === "permanent") throw slackPlatformError("missing_scope");
+    return { ok: true, messages: [{ ts: "30.0", user: "UOTHER", text: "human only" }] };
+  };
+  const replyCalls = () => f.calls.filter(({ method }) => method === "conversations.replies");
+  await f.start();
+
+  // Transient error leaves the event unacknowledged so Slack redelivers, without poisoning the negative cache
+  const unacked = f.emit(event("30.1", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "first" }));
+  void unacked.catch(() => {});
+  await until(() => f.warnings.length === 1);
+  assert.equal(replyCalls().length, 1);
+  assert.equal(f.log.filter((entry) => entry === "ack").length, 0);
+  assert.notEqual(replyCalls()[0].client, f.calls.find(({ method }) => method === "auth.test")?.client,
+    "participation probe must use an isolated non-retrying client");
+
+  // Permanent error logs a warning, ACKs, and caches the negative miss
+  mode = "permanent";
+  await f.emit(event("30.2", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "second" }));
+  assert.equal(replyCalls().length, 2);
+  assert.equal(f.warnings.length, 2);
+  t.mock.timers.tick(59_999);
+  await f.emit(event("30.3", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "third" }));
+  assert.equal(replyCalls().length, 2);
+
+  // After TTL expires, a normal negative lookup is cached for the full TTL
+  mode = "miss";
+  t.mock.timers.tick(1);
+  await f.emit(event("30.4", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "fourth" }));
+  assert.equal(replyCalls().length, 3);
+  t.mock.timers.tick(59_999);
+  await f.emit(event("30.5", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "fifth" }));
+  assert.equal(replyCalls().length, 3);
+
+  // Setting threadParticipationCacheMs: 0 disables negative caching
+  await f.reload({ threadParticipationCacheMs: 0 });
+  await f.emit(event("30.6", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "sixth" }));
+  await f.emit(event("30.7", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "seventh" }));
+  await f.medium.stop();
+
+  assert.equal(replyCalls().length, 5);
+  assert.equal(f.dispatches.length, 0);
+});
+
+test("wakeOnParticipatingThread: false drops unmentioned replies even on bot-started threads", async (t) => {
+  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: false });
+  await f.start();
+  const root = await f.medium.deliver({ channelId: "C123" }, "proactive root");
+  assert.ok(root.messageId);
+  await f.emit(event("40.1", { thread_ts: root.messageId, parent_user_id: "UBOT", text: "unmentioned reply" }));
+  assert.equal(f.dispatches.length, 0);
+  assert.equal(f.calls.filter(({ method }) => method === "conversations.replies").length, 0);
+
+  await f.emit(event("40.2", { thread_ts: root.messageId, parent_user_id: "UBOT", text: "<@UBOT> explicit mention" }));
+  await f.medium.stop();
+  assert.equal(f.dispatches.length, 1);
+  assert.equal(f.dispatches[0].prompt, "explicit mention");
 });

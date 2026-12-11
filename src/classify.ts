@@ -16,6 +16,7 @@ export interface SlackInboundEvent {
   user?: string;
   text?: string;
   thread_ts?: string;
+  parent_user_id?: string;
   channel_type?: string;
   bot_id?: string;
   bot_profile?: { id?: string };
@@ -54,7 +55,9 @@ export function classifySlackEvent(
   const route = routeSlackEvent(event, cfg, botUserId, botId);
   if (!route) return null;
   const { requiresParticipatingThread, allowBots: _allowBots, initialHistoryLimit: _initialHistoryLimit, ...inbound } = route;
-  const participatingThread = Boolean(event.thread_ts && hasThreadSession?.(inbound.sessionKey));
+  const participatingThread = Boolean(
+    event.thread_ts && (event.parent_user_id?.trim() === botUserId || hasThreadSession?.(inbound.sessionKey)),
+  );
   return requiresParticipatingThread && !participatingThread ? null : { ...inbound, participatingThread };
 }
 

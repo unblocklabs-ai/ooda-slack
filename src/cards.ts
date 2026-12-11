@@ -347,7 +347,7 @@ export class ChildCardPresenter {
     const { child, postToken, accountId, milestone, operation } = card;
     card.renderedMilestone = milestone;
     const terminalSignal = this.terminalSignal();
-    const { cfg } = this.clients();
+    const { cfg, onPosted } = this.clients();
     const ended = terminal !== undefined;
     if (!child.channelId || child.accountId !== accountId || accountId !== cfg.accountId) return;
     const target = { channelId: child.channelId, threadId: child.threadId, accountId: child.accountId };
@@ -405,7 +405,7 @@ export class ChildCardPresenter {
       const postSignal = replacing ? lifecycle : signal;
       const result = await card.slot.render(`${style}\n${text}`, {
         post: (operationId) => sendWithFallback((blocks) =>
-          this.client.run(postToken, postSignal, async (postWeb) => (await postSlack(this.host, { postWeb, cfg, signal: postSignal },
+          this.client.run(postToken, postSignal, async (postWeb) => (await postSlack(this.host, { postWeb, cfg, signal: postSignal, onPosted },
             target, text, blocks, { ...source, operationId }, undefined, postSignal)).ts!), postSignal),
         update: async (ts) => {
           action = "update";

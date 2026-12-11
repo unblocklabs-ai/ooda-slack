@@ -1,6 +1,6 @@
 import { unlink } from "node:fs/promises";
 import { SocketModeClient } from "@slack/socket-mode";
-import { WebClient, type WebAPICallResult } from "@slack/web-api";
+import { ErrorCode, WebClient, type ConversationsRepliesResponse, type WebAPICallResult } from "@slack/web-api";
 import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, DispatchAcceptedTurnInput, InboundAttachment, InboundImage,
@@ -19,6 +19,11 @@ import { ReplyWriter, type ReplyTargetClaim } from "./writer.js";
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
 const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
 const STALE_DM_ERRORS = new Set(["channel_not_found", "not_in_channel", "is_archived"]);
+const PERMANENT_PARTICIPATION_ERRORS = new Set([
+  "missing_scope", "channel_not_found", "thread_not_found", "not_in_channel", "is_archived",
+  "invalid_auth", "not_authed", "token_revoked", "account_inactive",
+  "method_not_supported_for_channel_type", "channel_type_not_supported",
+]);
 const TERMINAL_CARD_DRAIN_MS = 500;
 
 function writeToken(cfg: SlackConfig): string {
@@ -30,10 +35,25 @@ function enrichmentSignal(cfg: SlackConfig): AbortSignal {
 }
 
 type UserLookup = ReturnType<SlackDirectory["getUser"]>;
+type ThreadReplyMessage = NonNullable<ConversationsRepliesResponse["messages"]>[number] & { username?: string };
 
 function senderName(userId: string, user: Awaited<UserLookup>): string {
   return [user?.displayName, user?.realName, user?.name]
     .find((value) => value?.trim())?.replace(/\s+/g, " ").trim() ?? userId;
+}
+
+function messageSenderLabel(
+  user: string | undefined,
+  info: Awaited<UserLookup>,
+  botName?: string,
+  botId?: string,
+): string | undefined {
+  return [info?.displayName, info?.realName, info?.name, botName]
+    .find((value) => value?.trim())?.replace(/\s+/g, " ").trim() ?? user ?? botId;
+}
+
+function threadCacheKey(channelId: string, threadTs: string): string {
+  return `${channelId}:${threadTs}`;
 }
 
 class SerialByKey {
@@ -77,6 +97,8 @@ export class SlackAdapter implements OodaMedium {
   private unsubscribeChildren?: () => void;
   private readonly pending = new Set<Promise<void>>();
   private readonly userLookups = new Map<string, { expiresAt: number; lookup: UserLookup }>();
+  private readonly postedThreads = new Set<string>();
+  private readonly threadParticipationMisses = new Map<string, number>();
   private dmChannels = new Map<string, Promise<string>>();
   private shutdown = new AbortController();
   private terminalCards = new AbortController();
@@ -88,6 +110,7 @@ export class SlackAdapter implements OodaMedium {
   private readonly turns = new SerialByKey();
   private readonly cards: ChildCardPresenter;
   private readonly dmClient = createSignalClient();
+  private readonly threadClient = createSignalClient();
   private readonly firstReplies = new Map<string, { messageId: string; status: "unused" | "sending" | "reserved" | "used" }>();
   private readonly visibleReplies = new Map<string, (target: MediumDeliveryTarget) => void>();
   readonly directory: SlackDirectory = createSlackDirectory(() => ({
@@ -174,6 +197,8 @@ export class SlackAdapter implements OodaMedium {
     } finally {
       while (this.pending.size) await Promise.all(this.pending);
       this.userLookups.clear();
+      this.postedThreads.clear();
+      this.threadParticipationMisses.clear();
       // Keep receiving lifecycle evidence through reauthentication.
       if (!keepCards) {
         this.unsubscribeChildren?.();
@@ -204,10 +229,16 @@ export class SlackAdapter implements OodaMedium {
         this.cards.onConfigReload(true);
       }
       if (this.postWeb !== previousPostWeb || next.accountId !== previous.accountId) this.dmChannels = new Map();
+      if (credentialsChanged || this.postWeb !== previousPostWeb) this.postedThreads.clear();
       if (credentialsChanged || this.userWeb !== previousUserWeb || next.userLookupCacheMs !== previous.userLookupCacheMs) {
         this.userLookups.clear();
       }
+      if (credentialsChanged || this.userWeb !== previousUserWeb
+        || next.threadParticipationCacheMs !== previous.threadParticipationCacheMs) {
+        this.threadParticipationMisses.clear();
+      }
       this.trimUserLookups(next.nameCacheMax);
+      this.trimThreadCaches(next.threadParticipationCacheMax);
       if (!reconnect) return;
       try {
         await this.connect(true);
@@ -218,6 +249,8 @@ export class SlackAdapter implements OodaMedium {
         this.userWeb = previousUserWeb;
         this.dmChannels = new Map();
         this.userLookups.clear();
+        this.postedThreads.clear();
+        this.threadParticipationMisses.clear();
         await this.connect(true).catch(() => this.host.logger.error("Slack connection could not be restored after config reload"));
         throw error;
       }
@@ -279,14 +312,19 @@ export class SlackAdapter implements OodaMedium {
     await this.ingress.run(sessionKey, async () => {
       // A tagged root may still be enriching ahead of this reply on the same key.
       const session = (requiresParticipatingThread || historyLimit > 0) && this.host.transcripts.getSessionByKey(sessionKey);
+      let prefetchedReplies: ThreadReplyMessage[] | undefined;
       if (requiresParticipatingThread && !session) {
-        await ack();
-        this.observeAmbient(cfg, bot, event, body);
-        return;
+        const participation = await this.checkThreadParticipation(cfg, bot, event, historyLimit);
+        if (!participation.participating) {
+          await ack();
+          this.observeAmbient(cfg, bot, event, body);
+          return;
+        }
+        prefetchedReplies = participation.messages;
       }
       const [enriched, history] = await Promise.all([
         enrich(),
-        !session && historyLimit > 0 ? this.threadHistory(cfg, event, historyLimit) : undefined,
+        !session && historyLimit > 0 ? this.threadHistory(cfg, event, historyLimit, prefetchedReplies) : undefined,
       ]);
       if (!enriched) {
         await ack();
@@ -407,24 +445,128 @@ export class SlackAdapter implements OodaMedium {
     return { user, userName, images: images.length ? images : undefined, attachments: attachments.length ? attachments : undefined, notes };
   }
 
-  private async threadHistory(cfg: SlackConfig, event: SlackInboundEvent, limit: number): Promise<string | undefined> {
+  private isBotReplyMessage(message: ThreadReplyMessage, bot: { userId: string; botId?: string }): boolean {
+    if (message.user?.trim() === bot.userId) return true;
+    if (bot.botId && (message.bot_id?.trim() === bot.botId || message.bot_profile?.id?.trim() === bot.botId)) return true;
+    return message.reply_users?.includes(bot.userId) === true;
+  }
+
+  private async checkThreadParticipation(
+    cfg: SlackConfig,
+    bot: { userId: string; botId?: string },
+    event: SlackInboundEvent,
+    historyLimit: number,
+  ): Promise<{ participating: boolean; messages?: ThreadReplyMessage[] }> {
+    const threadTs = event.thread_ts;
+    if (!threadTs) return { participating: false };
+    if (event.parent_user_id?.trim() === bot.userId) return { participating: true };
+    const key = threadCacheKey(event.channel, threadTs);
+    if (this.postedThreads.has(key)) return { participating: true };
+    if (this.cfg.threadParticipationCacheMs) {
+      const expiresAt = this.threadParticipationMisses.get(key);
+      if (expiresAt !== undefined) {
+        if (expiresAt > Date.now()) return { participating: false };
+        this.threadParticipationMisses.delete(key);
+      }
+    }
+    const signal = withTimeoutSignal(cfg.enrichmentTimeoutMs, this.shutdown.signal);
+    const readToken = cfg.userToken ?? cfg.botToken;
+    const scanLimit = cfg.threadParticipationScanLimit || 1000;
+    const fetchLimit = Math.max(scanLimit, historyLimit + 2);
+    let response: ConversationsRepliesResponse;
+    try {
+      response = await this.threadClient.run(readToken, signal, (client) =>
+        raceAbort(client.conversations.replies({
+          channel: event.channel, ts: threadTs, limit: fetchLimit,
+        }), signal, () => signal.reason));
+      if (!response.ok) {
+        throw Object.assign(new Error(response.error ?? "Slack conversations.replies failed"), {
+          code: ErrorCode.PlatformError, data: { error: response.error },
+        });
+      }
+    } catch (error) {
+      const code = slackError(error);
+      if (!this.shutdown.signal.aborted && code && PERMANENT_PARTICIPATION_ERRORS.has(code)) {
+        this.host.logger.warn("Slack thread participation lookup failed", {
+          channel: event.channel, threadTs, slackError: code,
+        });
+        this.rememberThreadMiss(key, this.cfg.threadParticipationCacheMs, cfg.accountId);
+        return { participating: false };
+      }
+      throw error;
+    }
+    const messages = (response.messages ?? []) as ThreadReplyMessage[];
+    if (messages.some((message) => this.isBotReplyMessage(message, bot))) {
+      this.rememberPostedThread(event.channel, threadTs, cfg.accountId);
+      return { participating: true, messages };
+    }
+    this.rememberThreadMiss(key, this.cfg.threadParticipationCacheMs, cfg.accountId);
+    return { participating: false };
+  }
+
+  private rememberPostedThread(channelId: string, threadTs: string | undefined, accountId?: string): void {
+    if (!threadTs || (accountId && accountId !== this.cfg.accountId)) return;
+    const key = threadCacheKey(channelId, threadTs);
+    this.threadParticipationMisses.delete(key);
+    this.postedThreads.delete(key);
+    this.postedThreads.add(key);
+    this.trimSet(this.postedThreads, this.cfg.threadParticipationCacheMax);
+  }
+
+  private invalidateThreadMiss(channelId: string, threadTs: string | undefined, accountId?: string): void {
+    if (!threadTs || (accountId && accountId !== this.cfg.accountId)) return;
+    this.threadParticipationMisses.delete(threadCacheKey(channelId, threadTs));
+  }
+
+  private rememberThreadMiss(key: string, ttl: number, accountId: string): void {
+    if (!ttl || accountId !== this.cfg.accountId || this.postedThreads.has(key)) return;
+    const now = Date.now();
+    for (const [candidate, expiresAt] of this.threadParticipationMisses) {
+      if (expiresAt <= now) this.threadParticipationMisses.delete(candidate);
+    }
+    this.threadParticipationMisses.delete(key);
+    this.threadParticipationMisses.set(key, now + ttl);
+    this.trimMap(this.threadParticipationMisses, this.cfg.threadParticipationCacheMax);
+  }
+
+  private trimThreadCaches(max: number): void {
+    this.trimSet(this.postedThreads, max);
+    this.trimMap(this.threadParticipationMisses, max);
+  }
+
+  private async threadHistory(
+    cfg: SlackConfig,
+    event: SlackInboundEvent,
+    limit: number,
+    prefetchedReplies?: ThreadReplyMessage[],
+  ): Promise<string | undefined> {
     if (!event.thread_ts) return;
     const signal = enrichmentSignal(cfg);
-    const response = await raceAbort(this.readWebClient.conversations.replies({
-      channel: event.channel, ts: event.thread_ts, limit: limit + 2,
-    }), signal).catch(() => undefined);
-    if (!response?.ok) return;
+    let rawMessages = prefetchedReplies;
+    if (!rawMessages) {
+      const response = await raceAbort(this.readWebClient.conversations.replies({
+        channel: event.channel, ts: event.thread_ts, limit: limit + 2,
+      }), signal).catch(() => undefined);
+      if (!response?.ok) return;
+      rawMessages = (response.messages ?? []) as ThreadReplyMessage[];
+    }
     const before = Number(event.ts);
-    const messages = (response.messages ?? []).flatMap(({ ts, text, user }) => {
+    const messages = rawMessages.flatMap(({ ts, text, user, bot_id, bot_profile, username }) => {
       const time = Number(ts);
       const body = text?.trim();
-      return time < before && body ? [{ time, body, user }] : [];
+      const senderUser = user?.trim() || undefined;
+      const botName = bot_profile?.name?.trim() || username?.trim() || undefined;
+      const botId = bot_id?.trim() || bot_profile?.id?.trim() || undefined;
+      return time < before && body ? [{ time, body, user: senderUser, botName, botId }] : [];
     }).sort((a, b) => a.time - b.time).slice(-limit);
     if (!messages.length) return;
-    const lines = await Promise.all(messages.map(async ({ body, user }) => {
-      if (!cfg.labelSenders || !user) return body;
-      const info = signal.aborted ? null : await raceAbort(this.lookupUser(cfg, user), signal).catch(() => null);
-      return `${senderName(user, info)}: ${body}`;
+    const lines = await Promise.all(messages.map(async ({ body, user, botName, botId }) => {
+      if (!cfg.labelSenders) return body;
+      const info = user && !signal.aborted
+        ? await raceAbort(this.lookupUser(cfg, user), signal).catch(() => null)
+        : null;
+      const label = messageSenderLabel(user, info, botName, botId);
+      return label ? `${label}: ${body}` : body;
     }));
     const history = lines.join("\n").replace(/<(\/?slack_thread_history)>/g, "&lt;$1&gt;");
     return `<slack_thread_history>\n${history}\n</slack_thread_history>`;
@@ -453,10 +595,22 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private trimUserLookups(max: number): void {
+    this.trimMap(this.userLookups, max);
+  }
+
+  private trimMap<K, V>(map: Map<K, V>, max: number): void {
     if (!max) return;
-    for (const userId of this.userLookups.keys()) {
-      if (this.userLookups.size <= max) break;
-      this.userLookups.delete(userId);
+    for (const key of map.keys()) {
+      if (map.size <= max) break;
+      map.delete(key);
+    }
+  }
+
+  private trimSet<T>(set: Set<T>, max: number): void {
+    if (!max) return;
+    for (const value of set) {
+      if (set.size <= max) break;
+      set.delete(value);
     }
   }
 
@@ -571,7 +725,13 @@ export class SlackAdapter implements OodaMedium {
   }
 
   private posting(): SlackPosting {
-    return { postWeb: this.postWeb, cfg: this.cfg, signal: this.shutdown.signal };
+    const accountId = this.cfg.accountId;
+    return {
+      postWeb: this.postWeb,
+      cfg: this.cfg,
+      signal: this.shutdown.signal,
+      onPosted: (channelId, threadTs) => this.rememberPostedThread(channelId, threadTs, accountId),
+    };
   }
 
   async write<T extends WebAPICallResult>(
@@ -580,7 +740,18 @@ export class SlackAdapter implements OodaMedium {
   ): Promise<T> {
     assertSlackAccount(target, this.cfg.accountId);
     const address = { ...target, accountId: this.cfg.accountId };
-    const result = await writeSlack(this.host, source, address, action, call, messageId);
+    let result: T;
+    try {
+      result = await writeSlack(this.host, source, address, action, call, messageId);
+    } catch (error) {
+      if (action === "upload" && address.threadId && !isDefiniteCreateRejection(error)) {
+        this.invalidateThreadMiss(address.channelId, address.threadId, address.accountId);
+      }
+      throw error;
+    }
+    if (action === "upload" && address.threadId) {
+      this.rememberPostedThread(address.channelId, address.threadId, address.accountId);
+    }
     if (action !== "delete") this.visibleReplies.get(source.sessionId)?.(address);
     return result;
   }
@@ -607,6 +778,9 @@ export class SlackAdapter implements OodaMedium {
       try {
         posts.push(await postSlack(this.host, posting, target, chunk, index === 0 ? blocks : undefined, source, maxWaitMs));
       } catch (error) {
+        if (target.threadId && !isDefiniteCreateRejection(error)) {
+          this.invalidateThreadMiss(target.channelId, target.threadId, target.accountId);
+        }
         if (evictDm && STALE_DM_ERRORS.has(slackError(error) ?? "")) evictDm();
         throw error;
       }

@@ -193,13 +193,21 @@ export async function withSlackRateLimit<T>(send: () => Promise<T>,
   }
 }
 
-export type SlackPosting = { postWeb: WebClient; cfg: SlackConfig; signal: AbortSignal };
+export type SlackPosting = {
+  postWeb: WebClient;
+  cfg: SlackConfig;
+  signal: AbortSignal;
+  onPosted?: (channelId: string, threadTs: string) => void;
+};
 
-export function postSlack(host: OodaHostContext, { postWeb, cfg, signal }: SlackPosting, target: MediumDeliveryTarget,
+export async function postSlack(host: OodaHostContext, { postWeb, cfg, signal, onPosted }: SlackPosting, target: MediumDeliveryTarget,
   text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = cfg.rateLimitMaxWaitMs, requestSignal?: AbortSignal) {
-  return writeSlack(host, source, target, "post", () => withSlackRateLimit(() => postWeb.chat.postMessage({
+  const response = await writeSlack(host, source, target, "post", () => withSlackRateLimit(() => postWeb.chat.postMessage({
     channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
   }), maxWaitMs, cfg.rateLimitMaxAttempts, signal, requestSignal));
+  const threadTs = target.threadId ?? response.ts;
+  if (threadTs) onPosted?.(target.channelId, threadTs);
+  return response;
 }
 
 export async function writeSlack<T extends WebAPICallResult>(

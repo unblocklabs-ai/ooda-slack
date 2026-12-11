@@ -39,6 +39,9 @@ export interface SlackConfig {
   labelSenders: boolean;
   nameCacheMax: number;
   userLookupCacheMs: number;
+  threadParticipationCacheMs: number;
+  threadParticipationCacheMax: number;
+  threadParticipationScanLimit: number;
   enrichmentTimeoutMs: number;
   dmOpenTimeoutMs: number;
   initialHistoryLimit: number;
@@ -149,6 +152,9 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     labelSenders: boolean(raw.labelSenders) ?? false,
     nameCacheMax: number("nameCacheMax", 1000),
     userLookupCacheMs: number("userLookupCacheMs", 300_000),
+    threadParticipationCacheMs: number("threadParticipationCacheMs", 60_000),
+    threadParticipationCacheMax: number("threadParticipationCacheMax", 1000),
+    threadParticipationScanLimit: number("threadParticipationScanLimit", 100),
     enrichmentTimeoutMs: timer("enrichmentTimeoutMs", 10_000),
     dmOpenTimeoutMs: timer("dmOpenTimeoutMs", 15_000),
     initialHistoryLimit: number("initialHistoryLimit", 0, Number.MAX_SAFE_INTEGER - 2),

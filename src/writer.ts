@@ -70,7 +70,7 @@ export class ReplyWriter {
   async post(text: string, operationId: string, signal: AbortSignal): Promise<string> {
     const source = this.source;
     const result = await this.writeClient.run(this.token, signal, (postWeb) =>
-      postSlack(this.host, { postWeb, cfg: this.config, signal }, this.destination(), text, undefined, {
+      postSlack(this.host, { ...this.snapshot, postWeb, signal }, this.destination(), text, undefined, {
         sessionId: source.sessionId,
         operationId,
         // The HTTP response can arrive on either side of dispatch returning.
