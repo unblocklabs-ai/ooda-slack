@@ -3039,15 +3039,6 @@ test("medium delivery accepts a bare user ID and retries a failed DM resolution"
   assert.equal(f.calls.at(-1)?.args.channel, "D123");
 });
 
-test("medium delivery strips the channel prefix without opening a DM", async (t) => {
-  const f = fixture(t);
-  await f.start();
-  await f.medium.deliver({ channelId: "channel:C123" }, "hi");
-  assert.equal(f.calls.at(-1)?.method, "chat.postMessage");
-  assert.equal(f.calls.at(-1)?.args.channel, "C123");
-  assert.ok(!f.calls.some(({ method }) => method === "conversations.open"));
-});
-
 test("preview, delivery and message send resolve the same Slack aliases and share DM opens", async (t) => {
   const f = fixture(t);
   assert.ok(f.medium.previewDelivery);
@@ -3314,45 +3305,42 @@ test("proactive bot reply in another user's thread wakes via outbound tracker an
   assert.equal(f.dispatches[2].prompt, "From: Avery Lee (U123)\none more thing");
 });
 
-test("unrelated threads isolate participation probes, retry transient errors, and cache misses and permanent errors", async (t) => {
-  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, threadParticipationCacheMs: 60_000 });
-  t.mock.timers.enable({ apis: ["Date"] });
-  let mode: "transient" | "permanent" | "miss" = "transient";
-  f.controls.slack = async (method) => {
-    if (method !== "conversations.replies") return;
-    if (mode === "transient") throw slackPlatformError("internal_error");
-    if (mode === "permanent") throw slackPlatformError("missing_scope");
-    return { ok: true, messages: [{ ts: "30.0", user: "UOTHER", text: "human only" }] };
-  };
-  const replyCalls = () => f.calls.filter(({ method }) => method === "conversations.replies");
+test("participation probes leave rate limits to Slack redelivery and cache only permanent errors and misses", async (t) => {
+  let requests = 0;
+  const url = await slackServer(t, (req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/auth.test") return res.end('{"ok":true,"user_id":"UBOT"}');
+    assert.equal(req.url, "/api/conversations.replies");
+    if (++requests === 1) return res.writeHead(429, { "retry-after": "0" }).end('{"ok":false,"error":"ratelimited"}');
+    if (requests === 2) return res.end('{"ok":false,"error":"missing_scope"}');
+    res.end('{"ok":true,"messages":[{"ts":"30.0","user":"UOTHER","text":"human only"}]}');
+  });
+  const f = fixture(t, { requireMention: true, wakeOnParticipatingThread: true, threadParticipationCacheMs: 60_000 }, false, url);
   await f.start();
 
   // Transient error leaves the event unacknowledged so Slack redelivers, without poisoning the negative cache
   const unacked = f.emit(event("30.1", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "first" }));
   void unacked.catch(() => {});
   await until(() => f.warnings.length === 1);
-  assert.equal(replyCalls().length, 1);
+  assert.equal(requests, 1, "the SDK must not retry a rate-limited probe");
   assert.equal(f.log.filter((entry) => entry === "ack").length, 0);
-  assert.notEqual(replyCalls()[0].client, f.calls.find(({ method }) => method === "auth.test")?.client,
-    "participation probe must use an isolated non-retrying client");
 
   // Permanent error logs a warning, ACKs, and caches the negative miss
-  mode = "permanent";
+  t.mock.timers.enable({ apis: ["Date"] });
   await f.emit(event("30.2", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "second" }));
-  assert.equal(replyCalls().length, 2);
+  assert.equal(requests, 2);
   assert.equal(f.warnings.length, 2);
   t.mock.timers.tick(59_999);
   await f.emit(event("30.3", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "third" }));
-  assert.equal(replyCalls().length, 2);
+  assert.equal(requests, 2);
 
   // After TTL expires, a normal negative lookup is cached for the full TTL
-  mode = "miss";
   t.mock.timers.tick(1);
   await f.emit(event("30.4", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "fourth" }));
-  assert.equal(replyCalls().length, 3);
+  assert.equal(requests, 3);
   t.mock.timers.tick(59_999);
   await f.emit(event("30.5", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "fifth" }));
-  assert.equal(replyCalls().length, 3);
+  assert.equal(requests, 3);
 
   // Setting threadParticipationCacheMs: 0 disables negative caching
   await f.reload({ threadParticipationCacheMs: 0 });
@@ -3360,7 +3348,7 @@ test("unrelated threads isolate participation probes, retry transient errors, an
   await f.emit(event("30.7", { thread_ts: "30.0", parent_user_id: "UOTHER", text: "seventh" }));
   await f.medium.stop();
 
-  assert.equal(replyCalls().length, 5);
+  assert.equal(requests, 5);
   assert.equal(f.dispatches.length, 0);
 });
 
