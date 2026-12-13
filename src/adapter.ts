@@ -77,6 +77,8 @@ export class SlackAdapter implements OodaMedium {
   private postWeb: WebClient;
   private userWeb?: WebClient;
   private socket?: SocketModeClient;
+  // Started and not stopped, even while a failed reload has left no socket.
+  private running = false;
   private bot?: { userId: string; botId?: string; teamId?: string };
   private unsubscribeChildren?: () => void;
   private readonly pending = new Set<Promise<void>>();
@@ -115,11 +117,17 @@ export class SlackAdapter implements OodaMedium {
   get readWebClient(): WebClient { return this.userWeb ?? this.web; }
 
   start(): Promise<void> {
-    return this.lifecycle.enqueue(this.id, () => this.connect());
+    return this.lifecycle.enqueue(this.id, async () => {
+      await this.connect();
+      this.running = true;
+    });
   }
 
   stop(): Promise<void> {
-    return this.lifecycle.enqueue(this.id, () => this.disconnect());
+    return this.lifecycle.enqueue(this.id, () => {
+      this.running = false;
+      return this.disconnect();
+    });
   }
 
   private async connect(keepCardsOnFailure = false): Promise<void> {
@@ -199,9 +207,16 @@ export class SlackAdapter implements OodaMedium {
       const credentialsChanged = next.appToken !== previous.appToken || next.botToken !== previous.botToken
         || next.accountId !== previous.accountId;
       if (credentialsChanged && (!next.appToken || !next.botToken)) throw new Error("Slack appToken and botToken are required");
-      const reconnect = credentialsChanged && Boolean(this.socket);
+      // A missing socket while running means a prior reload and its rollback both failed; retry now.
+      const hadSocket = Boolean(this.socket);
+      const reconnect = this.running && (credentialsChanged || !hadSocket);
       if (previous.subagentCards && !next.subagentCards) this.cards.onConfigReload(false);
-      if (reconnect) await this.disconnect("Slack delivery credentials changed while opening a DM", true);
+      if (reconnect) {
+        const reason = credentialsChanged
+          ? "Slack delivery credentials changed while opening a DM"
+          : "Slack connection is recovering during config reload";
+        await this.disconnect(reason, true);
+      }
       const previousWeb = this.web;
       const previousPostWeb = this.postWeb;
       const previousUserWeb = this.userWeb;
@@ -227,6 +242,7 @@ export class SlackAdapter implements OodaMedium {
       try {
         await this.connect(true);
       } catch (error) {
+        if (!hadSocket && !credentialsChanged) throw error;
         this.cfg = previous;
         this.web = previousWeb;
         this.postWeb = previousPostWeb;

@@ -2935,6 +2935,85 @@ test("credential reload disconnects the old socket and delivers with the new acc
   assert.equal(f.messages.get(posted.messageId), "**unconverted**");
 });
 
+test("a reload after a failed reload and failed rollback reconnects and resumes cards without a restart", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardDelayMs: 0, subagentCardUpdateIntervalMs: 0 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  let outage = false;
+  f.controls.slack = async (method) => {
+    if (method === "auth.test" && outage) throw new Error("network down");
+  };
+  await f.start();
+  outage = true;
+  await assert.rejects(f.reload({ botToken: "xoxb-next" }), /network down/);
+  assert.equal(f.connects, 1);
+  assert.equal(f.disconnects, 1);
+  assert.ok(f.warnings.includes("Slack connection could not be restored after config reload"));
+  assert.equal(f.childListeners.size, 1, "a failed rollback keeps child lifecycle evidence for recovery");
+  const child = researchChild();
+  await publish({ type: "spawned", child });
+  assert.equal(f.calls.filter(({ method }) => method.startsWith("chat.")).length, 0, "no card writes while disconnected");
+  outage = false;
+  // Same credentials as the rolled-back config: only the missing socket calls for a reconnect.
+  await f.reload({});
+  assert.equal(f.connects, 2);
+  await until(() => f.cardIds.has(child.runId));
+  assert.equal(f.calls.find(({ method }) => method === "chat.postMessage")?.token, config.botToken);
+  await f.emit();
+  await until(() => f.dispatches.length === 1);
+  assert.equal(f.childListeners.size, 1, "recovery must not register a second listener");
+});
+
+test("a failed reload and rollback can recover with rotated credentials and does not double-retry while still down", async (t) => {
+  const f = fixture(t);
+  let outage = false;
+  let authTests = 0;
+  f.controls.slack = async (method) => {
+    if (method === "auth.test") {
+      authTests++;
+      if (outage) throw new Error("network down");
+    }
+  };
+  await f.start();
+  assert.equal(authTests, 1);
+  outage = true;
+  await assert.rejects(f.reload({ botToken: "xoxb-next" }), /network down/);
+  assert.equal(authTests, 3, "initial failed reload attempts new credentials then rollback");
+  // Settings-only reload while still down attempts connect once (no redundant rollback retry) and keeps the setting.
+  await assert.rejects(f.reload({ requireMention: false }), /network down/);
+  assert.equal(authTests, 4);
+  outage = false;
+  await f.reload({ botToken: "xoxb-next", requireMention: false });
+  assert.equal(f.connects, 2);
+  await f.medium.deliver({ channelId: "C123" }, "hello");
+  assert.equal(f.calls.find(({ method }) => method === "chat.postMessage")?.token, "xoxb-next");
+});
+
+test("stop after a failed reload and failed rollback unsubscribes children, stops cards, and stays stopped", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardDelayMs: 0, subagentCardUpdateIntervalMs: 0 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  let outage = false;
+  f.controls.slack = async (method) => {
+    if (method === "auth.test" && outage) throw new Error("network down");
+  };
+  await f.start();
+  outage = true;
+  await assert.rejects(f.reload({ botToken: "xoxb-next" }), /network down/);
+  const child = researchChild();
+  await publish({ type: "spawned", child });
+  assert.equal(f.childListeners.size, 1);
+  await f.medium.stop();
+  assert.equal(f.childListeners.size, 0);
+  outage = false;
+  await f.reload({});
+  assert.equal(f.connects, 1, "a reload must not reconnect a stopped adapter");
+  // A card kept for reconnect would render on resume; a full stop closed it instead.
+  await f.medium.start();
+  assert.equal(f.connects, 2);
+  await delay(20);
+  assert.equal(f.calls.filter(({ method }) => method.startsWith("chat.")).length, 0);
+  assert.equal(f.cardIds.has(child.runId), false);
+});
+
 test("multi-chunk delivery keeps its run and account across reload, with an intent per post", async (t) => {
   const f = fixture(t, { formatMrkdwn: false });
   const firstPost = gate();
