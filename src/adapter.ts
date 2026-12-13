@@ -1,7 +1,7 @@
 import { unlink } from "node:fs/promises";
 import { SocketModeClient } from "@slack/socket-mode";
 import { ErrorCode, WebClient, type ConversationsRepliesResponse, type WebAPICallResult } from "@slack/web-api";
-import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
+import { isIngressDeniedError, KeyedQueue, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, DispatchAcceptedTurnInput, InboundAttachment, InboundImage,
   MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
@@ -56,23 +56,7 @@ function threadCacheKey(channelId: string, threadTs: string): string {
   return `${channelId}:${threadTs}`;
 }
 
-class SerialByKey {
-  private readonly tails = new Map<string, Promise<void>>();
-
-  async run(key: string, fn: () => Promise<void>): Promise<void> {
-    const next = (this.tails.get(key) ?? Promise.resolve()).then(fn);
-    const tail = next.catch(() => {});
-    this.tails.set(key, tail);
-    try {
-      await next;
-    } finally {
-      if (this.tails.get(key) === tail) this.tails.delete(key);
-    }
-  }
-}
-
-// Older SDKs don't declare workspaceId on Principal, but preserve it on ingress.
-type SlackDispatch = DispatchAcceptedTurnInput & { cleanUserText: string; principal: Principal & { workspaceId?: string } };
+type SlackDispatch = DispatchAcceptedTurnInput & { cleanUserText: string; principal: Principal };
 type SlackTranscripts = OodaHostContext["transcripts"] & {
   eventsSince?(opts: { sessionId: string }): CanonicalEvent[];
 };
@@ -105,9 +89,9 @@ export class SlackAdapter implements OodaMedium {
   private readonly enriching = new Map<string, {
     users: number; result?: ReturnType<SlackAdapter["enrich"]>; receipt?: "accepted" | "duplicate";
   }>();
-  private readonly lifecycle = new SerialByKey();
-  private readonly ingress = new SerialByKey();
-  private readonly turns = new SerialByKey();
+  private readonly lifecycle = new KeyedQueue();
+  private readonly ingress = new KeyedQueue();
+  private readonly turns = new KeyedQueue();
   private readonly cards: ChildCardPresenter;
   private readonly dmClient = createSignalClient();
   private readonly threadClient = createSignalClient();
@@ -131,11 +115,11 @@ export class SlackAdapter implements OodaMedium {
   get readWebClient(): WebClient { return this.userWeb ?? this.web; }
 
   start(): Promise<void> {
-    return this.lifecycle.run(this.id, () => this.connect());
+    return this.lifecycle.enqueue(this.id, () => this.connect());
   }
 
   stop(): Promise<void> {
-    return this.lifecycle.run(this.id, () => this.disconnect());
+    return this.lifecycle.enqueue(this.id, () => this.disconnect());
   }
 
   private async connect(keepCardsOnFailure = false): Promise<void> {
@@ -167,7 +151,7 @@ export class SlackAdapter implements OodaMedium {
     const pending = this.host.listPendingIngress?.("slack", { accountId: cfg.accountId }) ?? [];
     for (const { sessionId, eventId, sessionKey, prompt, principal, recoveryMeta } of pending.toSorted((a, b) => a.seq - b.seq)) {
       const { cleanUserText, firstReplyOnly } = recoveryMeta ?? {};
-      void this.track(this.turns.run(sessionId, () => this.runReply({
+      void this.track(this.turns.enqueue(sessionId, () => this.runReply({
         sessionId, ingressEventId: eventId, sessionKey, prompt, principal,
         cleanUserText: typeof cleanUserText === "string" ? cleanUserText
           : this.host.transcripts.readActiveBranch(sessionId)?.events.find((event) => event.eventId === eventId)?.visibility.display ?? "",
@@ -209,7 +193,7 @@ export class SlackAdapter implements OodaMedium {
   }
 
   onConfigReload(raw: Record<string, unknown>): Promise<void> {
-    return this.lifecycle.run(this.id, async () => {
+    return this.lifecycle.enqueue(this.id, async () => {
       const next = normalizeSlackConfig(raw, this.host.stateDir);
       const previous = this.cfg;
       const credentialsChanged = next.appToken !== previous.appToken || next.botToken !== previous.botToken
@@ -309,7 +293,7 @@ export class SlackAdapter implements OodaMedium {
     const enrich = () => shared.result ??= this.enrich(cfg, event, allowBots);
     // Observe an eagerly started rejection until the serialized commit can await it.
     if (!requiresParticipatingThread) void enrich().catch(() => {});
-    await this.ingress.run(sessionKey, async () => {
+    await this.ingress.enqueue(sessionKey, async () => {
       // A tagged root may still be enriching ahead of this reply on the same key.
       const session = (requiresParticipatingThread || historyLimit > 0) && this.host.transcripts.getSessionByKey(sessionKey);
       let prefetchedReplies: ThreadReplyMessage[] | undefined;
@@ -344,14 +328,23 @@ export class SlackAdapter implements OodaMedium {
       const labeled = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
       const prompt = [history, labeled, allowSilentReply ? SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
       const occurredAt = Number(event.ts) * 1000;
-      const receipt = this.host.commitIngress({
-        eventKey, sessionKey, prompt, displayText: cleanUserText,
-        images, attachments, principal, occurredAt: Number.isFinite(occurredAt) ? Math.floor(occurredAt) : undefined,
-        recoveryMeta: {
-          cleanUserText, firstReplyOnly, allowSilentReply, accountId: cfg.accountId, threadId: principal.threadId,
-          channelId: principal.channelId, messageId: principal.messageId,
-        },
-      });
+      let receipt: ReturnType<OodaHostContext["commitIngress"]>;
+      try {
+        receipt = this.host.commitIngress({
+          eventKey, sessionKey, prompt, displayText: cleanUserText,
+          images, attachments, principal, occurredAt: Number.isFinite(occurredAt) ? Math.floor(occurredAt) : undefined,
+          recoveryMeta: {
+            cleanUserText, firstReplyOnly, allowSilentReply, accountId: cfg.accountId, threadId: principal.threadId,
+            channelId: principal.channelId, messageId: principal.messageId,
+          },
+        });
+      } catch (err) {
+        if (!isIngressDeniedError(err)) throw err;
+        // A permission denial is terminal: Slack retries would be denied again.
+        this.host.logger.debug("Slack ingress denied at commit", { channelId: principal.channelId, userId: principal.userId });
+        await ack();
+        return;
+      }
       if (receipt.accepted) shared.receipt = "accepted";
       else shared.receipt ??= "duplicate";
       // An ACK transport failure cannot undo a committed turn: retries will now see a duplicate.
@@ -364,7 +357,7 @@ export class SlackAdapter implements OodaMedium {
       const { sessionId } = receipt;
       const added = cfg.ackReaction ? this.react("add", event, cfg.ackReaction) : undefined;
       // Only event-bound dispatch can claim and settle a committed ingress row.
-      const work = this.turns.run(sessionId, () => this.runReply({
+      const work = this.turns.enqueue(sessionId, () => this.runReply({
         sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, cleanUserText, principal, images,
       }, firstReplyOnly));
       void this.track(work.finally(async () => {
@@ -374,14 +367,15 @@ export class SlackAdapter implements OodaMedium {
       if (--shared.users !== 0) return;
       this.enriching.delete(eventKey);
       // Concurrent duplicate envelopes may share the files of an accepted event.
-      if (shared.receipt !== "duplicate") return;
-      const enriched = await shared.result;
+      // Otherwise (duplicate, denied or failed after enrichment) nothing claimed the downloads.
+      if (shared.receipt === "accepted") return;
+      const enriched = await shared.result?.catch(() => undefined);
       await Promise.all((enriched?.attachments ?? []).map(async ({ localPath }) => {
         try {
           await unlink(localPath);
         } catch (error) {
           if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
-            this.host.logger.warn("Slack duplicate attachment could not be removed");
+            this.host.logger.warn("Slack unclaimed attachment could not be removed");
           }
         }
       }));
@@ -709,6 +703,12 @@ export class SlackAdapter implements OodaMedium {
         } });
       } catch (error) {
         stopPresence();
+        if (isIngressDeniedError(error)) {
+          // A denied turn is not a failure: close the reply silently without notifying the denied user.
+          await reply.finish("", true).catch((finishError: unknown) =>
+            this.host.logger.warn("Slack failure reply could not be delivered", { slackError: slackError(finishError) }));
+          return;
+        }
         await reply.finish("Could not complete this turn.").catch((error: unknown) =>
           this.host.logger.warn("Slack failure reply could not be delivered", { slackError: slackError(error) }));
         throw error;

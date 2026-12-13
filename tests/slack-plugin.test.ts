@@ -733,6 +733,54 @@ test("commit failure leaves Slack unacknowledged; ACK failure after commit does 
   assert.deepEqual(f.log.filter((entry) => entry !== "users.info"), ["commit", "ack", "dispatch", "duplicate", "ack"]);
 });
 
+for (const [label, denial] of [
+  ["IngressDeniedError code", Object.assign(new Error("Ingress denied"), { code: "INGRESS_DENIED" })],
+  ["legacy permissions.deny message", new Error("Turn denied by permissions.deny")],
+] as const) {
+  test(`denied ingress (${label}) is acknowledged and removes unclaimed downloads`, async (t) => {
+    const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const f = fixture(t, { downloadsDir: dir });
+    const download = t.mock.method(globalThis, "fetch", async () => new Response("attachment"));
+    await f.start();
+    f.controls.beforeCommit = () => { throw denial; };
+    await f.emit(event("1.0", { files: [{ id: "F123", name: "notes.txt", url_private: "https://files.slack.com/notes.txt" }] }));
+    await f.medium.stop();
+    assert.equal(download.mock.callCount(), 1);
+    assert.deepEqual(f.log.filter((entry) => entry !== "users.info"), ["ack"]);
+    assert.equal(f.dispatches.length, 0);
+    assert.deepEqual(await readdir(dir), []);
+    assert.deepEqual(f.warnings, []);
+  });
+}
+
+test("dispatch-time ingress denial closes the reply silently without a failure notice", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  f.controls.dispatch = async () => { throw Object.assign(new Error("Ingress denied"), { code: "INGRESS_DENIED" }); };
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  await f.medium.stop();
+  assert.ok(![...f.messages.values()].includes("Could not complete this turn."));
+  assert.ok(!f.calls.some(({ args }) => args.text === "Could not complete this turn."));
+  assert.deepEqual(f.warnings, []);
+});
+
+test("non-denial commit failure leaves Slack unacknowledged and removes unclaimed downloads", async (t) => {
+  const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const f = fixture(t, { downloadsDir: dir });
+  const download = t.mock.method(globalThis, "fetch", async () => new Response("attachment"));
+  await f.start();
+  f.controls.beforeCommit = () => { throw new Error("write failed"); };
+  f.emit(event("1.0", { files: [{ id: "F123", name: "notes.txt", url_private: "https://files.slack.com/notes.txt" }] }));
+  await until(() => f.warnings.length === 1);
+  assert.equal(download.mock.callCount(), 1);
+  assert.ok(!f.log.includes("ack"));
+  assert.equal(f.dispatches.length, 0);
+  assert.deepEqual(await readdir(dir), []);
+});
+
 test("classifies a deterministic DM, channel or group route; per-channel mode overrides chat type then global", () => {
   const cfg = normalizeSlackConfig({
     ...config, replyToMode: "off", replyToModeByChatType: { dm: "all", group: "first" },
