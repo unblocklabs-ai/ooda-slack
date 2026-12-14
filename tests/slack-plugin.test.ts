@@ -12,7 +12,7 @@ import { ErrorCode, WebClient, type WebAPICallResult, type WebAPIRateLimitedErro
 import { MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
-  OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, SignalInput, ToolCallContext,
+  OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, SignalInput, ToolCallContext, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig, type SlackDirectory } from "@unblocklabs/ooda-slack";
 import { SlackMessageSlot } from "../dist/slot.js";
@@ -204,10 +204,12 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
     Reflect.deleteProperty(host.transcripts, "eventsSince");
   }
   const registered: OodaMedium[] = [];
+  const contributors = new Map<string, WakeContributor>();
   const tools = new Map<string, OodaTool>();
   const setup = Promise.resolve(plugin.register({
     host, registerMedium: (medium) => registered.push(medium), registerTool: (tool) => tools.set(tool.name, tool),
-    registerRunner: missing, registerWakeContributor: missing, registerObservationSink: missing, registerService: missing,
+    registerWakeContributor: (contributor) => contributors.set(contributor.id, contributor),
+    registerRunner: missing, registerObservationSink: missing, registerService: missing,
   }));
   t.after(async () => { await setup; await registered[0]?.stop(); });
 
@@ -238,6 +240,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
   }
   return {
     host, log, warnings, controls, committed, receipts, dispatches, running, steers, intents, calls, messages, cardIds, childListeners,
+    contributors,
     get directory() { return capabilities.get("slack.directory") as SlackDirectory | undefined; },
     emit, tool, get medium() { return registered[0]; }, get connects() { return connects; }, get disconnects() { return disconnects; },
     async start() { await setup; assert.equal(registered[0].id, "slack"); await registered[0].start(); log.length = 0; },
@@ -802,6 +805,69 @@ test("classifies a deterministic DM, channel or group route; per-channel mode ov
     assert.equal(route.firstReplyOnly, first);
     assert.equal(route.sessionKey, `slack:${type === "direct" ? "dm" : "channel"}:${channel}${expectedThread ? `:thread:${expectedThread}` : ""}`);
   }
+});
+
+test("channel overrides normalize values and explicit allowFrom wins over users", () => {
+  const cfg = normalizeSlackConfig({ ...config, channels: {
+    C123: {
+      users: [" U123 "], systemPrompt: " Be brief. ", skills: [" docs ", "", 42, " review "],
+      model: " custom ", runner: " pi ", thinkingLevel: "xhigh",
+    },
+    C456: { users: ["U123"], allowFrom: [], thinkingLevel: "invalid", systemPrompt: " " },
+  } }, stateDir);
+  const rule = cfg.channels.C123;
+  assert.equal(rule.systemPrompt, "Be brief.");
+  assert.deepEqual(rule.skills, ["docs", "review"]);
+  assert.equal(rule.model, "custom");
+  assert.equal(rule.runner, "pi");
+  assert.equal(rule.thinkingLevel, "xhigh");
+  assert.deepEqual(rule.allowFrom, ["U123"]);
+  assert.equal(classifySlackEvent(event("1.0", { user: "U456" }), cfg, "UBOT"), null);
+  assert.deepEqual(cfg.channels.C456.allowFrom, []);
+  assert.equal(cfg.channels.C456.thinkingLevel, undefined);
+  assert.equal(cfg.channels.C456.systemPrompt, undefined);
+});
+
+test("Slack dispatch inherits wildcard fields and drops removed overrides on reload", async (t) => {
+  const f = fixture(t, { channels: {
+    "*": { model: "default", runner: "pi", thinkingLevel: "high" },
+    C123: { model: "custom", thinkingLevel: "off" },
+  } });
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const { model, runner, thinkingLevel } = f.dispatches[0];
+  assert.deepEqual([model, runner, thinkingLevel], ["custom", "pi", "off"]);
+  await f.reload({ channels: { "*": { model: "updated" } } });
+  await f.emit(event("2.0"));
+  await until(() => f.dispatches.length === 2);
+  assert.equal(f.dispatches[1].model, "updated");
+  assert.ok(!("runner" in f.dispatches[1]));
+  assert.ok(!("thinkingLevel" in f.dispatches[1]));
+});
+
+test("Slack wake context scopes prompts and skills to the active account and channel", async (t) => {
+  const f = fixture(t, { accountId: "work", channels: {
+    C123: { systemPrompt: "Be brief.", skills: ["docs", "review"] },
+  } });
+  await f.start();
+  const contributor = f.contributors.get("ooda-slack-channel-context");
+  assert.ok(contributor);
+  assert.deepEqual(contributor.lanes, ["user"]);
+  const wake = (channelId?: string, medium = "slack", accountId = "work") => contributor.contribute({
+    agentId: "agent", sessionId: "session", sessionKey: "key", conversationId: "conversation", runId: "run",
+    lane: "user", contextStrategy: "append", prompt: "hello", recentEvents: [], deadlineMs: 1000,
+    principal: { medium, accountId, channelId, chatType: "channel" },
+  });
+  const additions = (await wake("C123"))?.systemPromptAdditions;
+  assert.equal(additions?.[0], "Be brief.");
+  assert.match(additions?.[1] ?? "", /docs, review/);
+  assert.equal(await wake("C123", "imsg"), null);
+  assert.equal(await wake("C123", "slack", "other"), null);
+  assert.equal(await wake("C456"), null);
+  await f.reload({ channels: { "*": { systemPrompt: "Updated.", skills: ["docs"] }, C123: { skills: [] } } });
+  assert.deepEqual(await wake("C123"), { systemPromptAdditions: ["Updated."] });
+  assert.equal(await wake(), null);
 });
 
 test("numeric Slack config rejects bad budgets by field and preserves zero", () => {

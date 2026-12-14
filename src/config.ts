@@ -1,19 +1,25 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
-import type { ChatType } from "@unblocklabs/ooda-sdk";
+import type { ChatType, ThinkingLevel } from "@unblocklabs/ooda-sdk";
 
 export type SlackChatType = Exclude<ChatType, "internal">;
 export type ReplyToMode = "all" | "first" | "off";
 type Policy = "open" | "allowlist" | "disabled";
 
-interface ChannelRule {
+export interface ChannelRule {
   enabled?: boolean;
   requireMention?: boolean;
   wakeOnParticipatingThread?: boolean;
   allowSilentReply?: boolean;
   allowBots?: boolean;
+  /** The users alias applies only when allowFrom is absent. */
   allowFrom?: string[];
+  systemPrompt?: string;
+  skills?: string[];
+  model?: string;
+  runner?: string;
+  thinkingLevel?: ThinkingLevel;
   replyToMode?: ReplyToMode;
   initialHistoryLimit?: number;
 }
@@ -107,6 +113,7 @@ export function expandHome(value: string): string {
 
 const modes = ["all", "first", "off"] as const;
 const policies = ["open", "allowlist", "disabled"] as const;
+const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: string): SlackConfig {
   const chatTypes = record(raw.replyToModeByChatType);
@@ -134,7 +141,12 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
         wakeOnParticipatingThread: boolean(rule.wakeOnParticipatingThread),
         allowSilentReply: boolean(rule.allowSilentReply),
         allowBots: boolean(rule.allowBots),
-        allowFrom: list(rule.allowFrom),
+        allowFrom: list(rule.allowFrom == null ? rule.users : rule.allowFrom),
+        systemPrompt: string(rule.systemPrompt),
+        skills: list(rule.skills),
+        model: string(rule.model),
+        runner: string(rule.runner),
+        thinkingLevel: choice(rule.thinkingLevel, thinkingLevels),
         replyToMode: choice(rule.replyToMode, modes),
         initialHistoryLimit: rule.initialHistoryLimit == null ? undefined
           : budget(rule.initialHistoryLimit, `channels.${channel}.initialHistoryLimit`, Number.MAX_SAFE_INTEGER - 2),

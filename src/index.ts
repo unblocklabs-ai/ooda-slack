@@ -16,13 +16,26 @@ export default defineOodaPlugin({
     const host: SlackCapabilityHost = api.host;
     const medium = new SlackAdapter(api.host);
     api.registerMedium(medium);
+    api.registerWakeContributor({
+      id: "ooda-slack-channel-context",
+      lanes: ["user"],
+      async contribute({ principal }) {
+        if (principal.medium !== "slack" || principal.accountId !== medium.config.accountId || !principal.channelId) return null;
+        const { systemPrompt, skills } = medium.channelOverrides(principal.channelId);
+        const systemPromptAdditions = systemPrompt ? [systemPrompt] : [];
+        if (skills?.length) {
+          systemPromptAdditions.push(`Load and follow these skills for requests in this Slack channel: ${skills.join(", ")}.`);
+        }
+        return systemPromptAdditions.length ? { systemPromptAdditions } : null;
+      },
+    });
     host.registerCapability?.("slack.directory", medium.directory);
     for (const tool of createSlackTools(medium)) api.registerTool(tool);
   },
 });
 
 export { SlackAdapter } from "./adapter.js";
-export { normalizeSlackConfig } from "./config.js";
+export { normalizeSlackConfig, type ChannelRule } from "./config.js";
 export { classifySlackEvent } from "./classify.js";
 export type { SlackDirectory } from "./directory.js";
 export { markdownToSlack } from "./mrkdwn.js";

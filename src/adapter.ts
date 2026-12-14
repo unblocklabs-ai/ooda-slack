@@ -116,6 +116,20 @@ export class SlackAdapter implements OodaMedium {
   get webClient(): WebClient { return this.cfg.userTokenReadOnly === false ? this.readWebClient : this.web; }
   get readWebClient(): WebClient { return this.userWeb ?? this.web; }
 
+  channelOverrides(channelId: string) {
+    const { channels } = this.cfg;
+    const rule = Object.hasOwn(channels, channelId) ? channels[channelId] : undefined;
+    const defaults = channels["*"];
+    const skills: readonly string[] | undefined = rule?.skills ?? defaults?.skills;
+    return {
+      systemPrompt: rule?.systemPrompt ?? defaults?.systemPrompt,
+      skills,
+      model: rule?.model ?? defaults?.model,
+      runner: rule?.runner ?? defaults?.runner,
+      thinkingLevel: rule?.thinkingLevel ?? defaults?.thinkingLevel,
+    } as const;
+  }
+
   start(): Promise<void> {
     return this.lifecycle.enqueue(this.id, async () => {
       await this.connect();
@@ -709,7 +723,13 @@ export class SlackAdapter implements OodaMedium {
     try {
       let result;
       try {
-        result = await this.host.dispatchTurn({ ...request, onEvent: (event) => {
+        const { model, runner, thinkingLevel } = this.channelOverrides(principal.channelId);
+        result = await this.host.dispatchTurn({
+          ...request,
+          ...(model && { model }),
+          ...(runner && { runner }),
+          ...(thinkingLevel && { thinkingLevel }),
+          onEvent: (event) => {
           if (!acceptingEvents) return;
           if (!started) {
             started = true;
