@@ -2240,6 +2240,57 @@ test("zero cadence updates the same task card immediately without exposing raw t
   assert.equal(f.childListeners.size, 0);
 });
 
+function visibleCardSummary(args: Record<string, unknown>) {
+  const blocks = args.blocks as Array<{ type: string; text?: { type: string; text: string } }>;
+  assert.deepEqual(blocks.map(({ type }) => type), ["task_card", "section"]);
+  assert.equal(blocks[1].text?.type, "plain_text");
+  return blocks[1].text?.text;
+}
+
+test("native task cards show visible progress and honest final states on the same thread message", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  for (const status of ["completed", "failed", "killed", "interrupted"] as const) {
+    const child = { ...researchChild(), runId: status, label: "Refresh inventory", startedAt: Date.now() - 72_000 };
+    const before = f.calls.length;
+    const writes = () => f.calls.slice(before).filter(({ method }) => method.startsWith("chat."));
+    await publish({ type: "spawned", child });
+    assert.equal(writes()[0].args.thread_ts, child.threadId);
+    assert.equal(visibleCardSummary(writes()[0].args), "Refresh inventory — running\nWorking (1m 12s)");
+    const progress = { ...childProgress(child), activityKind: "milestone" as const, statusText: "[verify] Checking formulas" };
+    await publish(progress);
+    assert.equal(visibleCardSummary(writes()[1].args), "Refresh inventory — running\n[verify] Checking formulas · Working (1m 12s)");
+    await publish({ type: "ended", child: { ...child, status, endedAt: Date.now() } });
+    await until(() => writes().length === 3);
+    assert.equal(visibleCardSummary(writes()[2].args),
+      `Refresh inventory — ${status === "killed" ? "cancelled" : status}\nFinished (1m 12s)`);
+    await publish(progress);
+    assert.deepEqual(writes().map(({ method }) => method), ["chat.postMessage", "chat.update", "chat.update"]);
+    assert.ok(writes().slice(1).every(({ args }) => args.ts === f.cardIds.get(child.runId)));
+  }
+});
+
+test("native task card previews stay compact without losing state or elapsed time", async (t) => {
+  const f = fixture(t, { subagentCards: true, taskCardBodyMaxChars: 0, taskCardTitleMaxChars: 0 });
+  const child = { ...researchChild(), label: "Refresh\ninventory " + "x".repeat(400) };
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  await publish({ type: "spawned", child });
+  const marker = "Tail only visible in expanded card";
+  await publish({ ...childProgress(child), statusText: "[verify] First line\n" + "x".repeat(400) + " " + marker });
+  const args = f.calls.filter(({ method }) => method === "chat.update")[0].args;
+  const [heading, activity, ...rest] = visibleCardSummary(args)!.split("\n");
+  assert.deepEqual(rest, []);
+  assert.match(heading, /^Refresh inventory .*… — running$/);
+  assert.ok(heading.length <= 200);
+  assert.match(activity, /^\[verify\] First line .*… · Working \(\d+s\)$/);
+  assert.ok(activity.length <= 240);
+  assert.doesNotMatch(activity, new RegExp(marker));
+  assert.match(JSON.stringify((args.blocks as unknown[])[0]), new RegExp(marker));
+});
+
 test("an unresolved card tombstone survives account rotations without blocking that run ID in another account", async (t) => {
   const f = fixture(t, { subagentCards: true });
   const child = researchChild();
