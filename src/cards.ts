@@ -73,20 +73,35 @@ function cardKey(accountId: string, runId: string): string {
   return JSON.stringify([accountId, runId]);
 }
 
+function formatActivity(activity: string, milestone: string | undefined, limit: number): string {
+  const milestoneLimit = limit - activity.length - " · ".length;
+  return milestone && (!limit || milestoneLimit > 0)
+    ? `${boundedText(milestone, limit ? milestoneLimit : 0)} · ${activity}`
+    : boundedText(activity, limit);
+}
+
+const NATIVE_SUMMARY_HEADING_MAX = 200;
+const NATIVE_SUMMARY_ACTIVITY_MAX = 240;
+
 function formatCardContent(child: ChildRunInfo, cfg: SlackConfig, ended: boolean, milestone?: string, operation?: string) {
   const title = boundedText(child.label || "Background task", cfg.taskCardTitleMaxChars);
   const elapsed = elapsedTime(child.startedAt, child.endedAt ?? Date.now());
   const activity = `${ended ? "Finished" : operation ?? "Working"} (${elapsed})`;
   const bodyLimit = cfg.taskCardBodyMaxChars;
-  const milestoneLimit = bodyLimit - activity.length - " · ".length;
-  const details = milestone && (!bodyLimit || milestoneLimit > 0)
-    ? `${boundedText(milestone, bodyLimit ? milestoneLimit : 0)} · ${activity}`
-    : boundedText(activity, bodyLimit);
+  const details = formatActivity(activity, milestone, bodyLimit);
   const outcome = ended ? (child.status === "completed" ? child.resultText : child.error || "Stopped") : undefined;
   const output = outcome ? boundedText(boundedText(stripBasicMarkdown(outcome).trim(), cfg.taskCardOutputMaxChars), bodyLimit) : "";
-  const heading = `${title} — ${child.status === "killed" ? "cancelled" : child.status}`;
+  const stateLabel = ` — ${child.status === "killed" ? "cancelled" : child.status}`;
+  const heading = `${title}${stateLabel}`;
   const lines = [heading, details, output].filter(Boolean);
-  return { title, details, output, text: lines.join("\n"), sections: lines.map(plainSection) as SlackBlocks };
+  // A task card can collapse its details. Put a compact readout in a sibling
+  // section, with no stale in-flight milestone or verbose output at terminal.
+  const summary = plainSection([
+    `${boundedText(title.replace(/\s+/g, " ").trim(), NATIVE_SUMMARY_HEADING_MAX - stateLabel.length)}${stateLabel}`,
+    formatActivity(activity, ended ? undefined : milestone?.replace(/\s+/g, " ").trim(),
+      Math.min(bodyLimit || NATIVE_SUMMARY_ACTIVITY_MAX, NATIVE_SUMMARY_ACTIVITY_MAX)),
+  ].join("\n"));
+  return { title, details, output, summary, text: lines.join("\n"), sections: lines.map(plainSection) as SlackBlocks };
 }
 
 async function retryTerminalUpdate(send: () => Promise<void>, signal: AbortSignal, edit: TerminalEdit, maxAttempts: number): Promise<void> {
@@ -352,7 +367,7 @@ export class ChildCardPresenter {
     if (!child.channelId || child.accountId !== accountId || accountId !== cfg.accountId) return;
     const target = { channelId: child.channelId, threadId: child.threadId, accountId: child.accountId };
     const source = { sessionId: child.parentSessionId, runId: child.runId };
-    const { title, details, output, text, sections } = formatCardContent(child, cfg, ended, milestone, operation);
+    const { title, details, output, summary, text, sections } = formatCardContent(child, cfg, ended, milestone, operation);
     const style = card.fallbackSections ? "section" : cfg.subagentCardStyle;
     let task: TaskCardBlock | undefined;
     const sendWithFallback = async <T>(send: (blocks: SlackBlocks) => Promise<T>, writeSignal: AbortSignal): Promise<T> => {
@@ -372,7 +387,7 @@ export class ChildCardPresenter {
         };
       }
       try {
-        return await send([task]);
+        return await send([task, summary]);
       } catch (error) {
         const code = slackError(error);
         if (code !== "invalid_blocks" && code !== "invalid_blocks_format") throw error;
