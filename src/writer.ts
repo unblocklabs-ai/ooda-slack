@@ -56,13 +56,15 @@ export class ReplyWriter {
 
   startStream(recipient: { teamId?: string; userId?: string }) {
     if (!recipient.teamId || !recipient.userId || !this.config.nativeStreaming || !this.config.streamEdits
-      || this.config.progressCards || !this.snapshot.target.threadId) return;
+      || !this.snapshot.target.threadId) return;
     const target = this.destination();
     if (!target.threadId) return;
     const streamer = this.writeClient.client(this.token).chatStream({
       channel: target.channelId, thread_ts: target.threadId,
       recipient_team_id: recipient.teamId, recipient_user_id: recipient.userId,
       buffer_size: this.config.streamBufferSize || undefined,
+      // Tool progress streams as one native plan timeline above the reply text.
+      ...(this.config.progressCards && { task_display_mode: "plan" }),
     });
     return { streamer, record: beginSlackWrite(this.host, this.source, target, "post") };
   }

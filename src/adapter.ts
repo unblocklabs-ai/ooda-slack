@@ -745,13 +745,13 @@ export class SlackAdapter implements OodaMedium {
             this.host.logger.warn("Slack failure reply could not be delivered", { slackError: slackError(finishError) }));
           return;
         }
-        await reply.finish("Could not complete this turn.").catch((error: unknown) =>
+        await reply.finish("Could not complete this turn.", false, true).catch((error: unknown) =>
           this.host.logger.warn("Slack failure reply could not be delivered", { slackError: slackError(error) }));
         throw error;
       }
       stopPresence();
       writer.setRunId(result.runId);
-      await reply.finish(result.text || (result.aborted ? "Turn cancelled." : ""), result.noReply);
+      await reply.finish(result.text || (result.aborted ? "Turn cancelled." : ""), result.noReply, result.aborted === true);
     } finally {
       stopPresence();
       releaseParent();

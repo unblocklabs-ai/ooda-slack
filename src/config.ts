@@ -60,7 +60,7 @@ export interface SlackConfig {
   replyFlushTimeoutMs: number;
   progressCards: boolean;
   subagentCards: boolean;
-  subagentCardStyle: "task_card" | "section";
+  subagentCardStyle: "plan" | "task_card" | "section";
   subagentCardDelayMs: number;
   subagentCardUpdateIntervalMs: number;
   subagentCardEditTimeoutMs: number;
@@ -179,7 +179,7 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     replyFlushTimeoutMs: timer("replyFlushTimeoutMs", 10_000),
     progressCards: boolean(raw.progressCards) ?? false,
     subagentCards: boolean(raw.subagentCards) ?? false,
-    subagentCardStyle: choice(raw.subagentCardStyle, ["task_card", "section"]) ?? "task_card",
+    subagentCardStyle: choice(raw.subagentCardStyle, ["plan", "task_card", "section"]) ?? "plan",
     subagentCardDelayMs: timer("subagentCardDelayMs", 2500),
     subagentCardUpdateIntervalMs: timer("subagentCardUpdateIntervalMs", 20_000),
     subagentCardEditTimeoutMs: timer("subagentCardEditTimeoutMs", 10_000),
