@@ -2,7 +2,7 @@ import type { ChatAppendStreamArguments } from "@slack/web-api";
 import { isSilentReply, SILENT_SENTINELS, startTimer } from "@unblocklabs/ooda-sdk";
 import type { TurnEvent } from "@unblocklabs/ooda-sdk";
 import { boundedText, isDefiniteCreateRejection, slackError, splitSlackText, withTimeoutSignal } from "./outbound.js";
-import { PLAN_MAX_TASKS, planProgress, safeOperation, type TaskStatus } from "./plan.js";
+import { PLAN_MAX_TASKS, planProgress, QUIET_REPLY_TOOLS, safeOperation, type TaskStatus } from "./plan.js";
 import { SlackMessageSlot } from "./slot.js";
 import type { ReplyWriter } from "./writer.js";
 
@@ -70,9 +70,11 @@ export class SlackReply {
     if (event.type === "delta" && this.cfg.streamEdits) {
       this.buffer += event.text;
     } else if (event.type === "tool_start" && this.cfg.progressCards) {
+      if (QUIET_REPLY_TOOLS.has(event.toolName)) return;
       this.active.set(event.toolCallId, event.toolName);
       this.trackTask(event.toolCallId, event.toolName, "in_progress");
     } else if (event.type === "tool_end" && this.cfg.progressCards) {
+      if (QUIET_REPLY_TOOLS.has(event.toolName)) return;
       this.active.delete(event.toolCallId);
       countTool(this.completed, event.toolName, event.isError);
       this.trackTask(event.toolCallId, event.toolName, event.isError ? "error" : "complete");

@@ -42,16 +42,34 @@ export function richText(text: string | undefined, max: number): RichTextBlock |
   };
 }
 
+/** Card/outcome bookkeeping tools that should never overwrite a child card's live operation line. */
+export const QUIET_CARD_TOOLS: ReadonlySet<string> = new Set([
+  "report_progress", "report_outcome", "progress_card",
+]);
+
+/** Internal delegation/status/card bookkeeping tools that should not stamp noisy "1/1 complete" plan headers on chat replies. */
+export const QUIET_REPLY_TOOLS: ReadonlySet<string> = new Set([
+  "spawn_orchestrator", "message_orchestrator", "orchestrator_status", "resolve_orchestrator",
+  "sessions_spawn", "subagents", ...QUIET_CARD_TOOLS,
+]);
+
 /** Never render tool names or args directly. */
 export function safeOperation(toolName: string, ended: boolean, isError?: boolean): string {
   if (isError) return "Tool step failed";
   switch (toolName) {
-    case "bash": case "exec": return ended ? "Ran a command" : "Running a command";
-    case "read": return ended ? "Read a file" : "Reading a file";
-    case "write": case "edit": return ended ? "Edited a file" : "Editing a file";
+    case "bash": case "exec": case "process": return ended ? "Ran a command" : "Running a command";
+    case "read": case "read_file": return ended ? "Read a file" : "Reading a file";
+    case "write": case "edit": case "write_file": case "edit_file": case "apply_patch":
+      return ended ? "Edited a file" : "Editing a file";
+    case "list_files": case "glob": case "grep": case "find_files": case "search_files":
+      return ended ? "Searched files" : "Searching files";
+    case "codemode": return ended ? "Ran a script" : "Running a script";
     case "web_search": return ended ? "Searched the web" : "Searching the web";
     case "web_fetch": return ended ? "Fetched a page" : "Fetching a page";
-    case "browser": return ended ? "Used the browser" : "Using the browser";
+    case "browser": case "browser_exec": case "browser_live":
+      return ended ? "Used the browser" : "Using the browser";
+    case "macos": case "macos_exec": case "macos_live": case "macos_screenshot": case "macos_act": case "macos_desktop":
+      return ended ? "Used macOS" : "Using macOS";
     default: return ended ? "Finished a tool step" : "Working with tools";
   }
 }

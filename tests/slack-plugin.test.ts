@@ -4178,3 +4178,146 @@ test("a broken native plan stream falls back to an edit with safe labels, never 
   assert.equal(writes()[3].args.text, "Completed: Ran a command ×1");
   assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args)), /bash|secret/);
 });
+
+test("terminal plan cards settle pending steps to error and hydrate persisted telemetry after restart", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+
+  // Case 1: completed child with an unreached pending step keeps an honest count and leaves no pending rows.
+  const child = researchChild();
+  await publish({ type: "spawned", child });
+  await publish(planProgressEvent(child, {
+    planTitle: "Fix CI",
+    steps: [
+      { id: "s1", title: "Patch docs", status: "complete" },
+      { id: "s2", title: "Run tests", status: "in_progress" },
+      { id: "s3", title: "Rerun workflow", status: "pending" },
+      { id: "s4", title: "Notify team", status: "pending", details: "Waiting on GitHub" },
+    ],
+  }));
+  await publish({ type: "ended", child: { ...child, status: "completed", endedAt: Date.now(), resultText: "Docs fixed" } });
+  await until(() => f.messages.get(f.cardIds.get(child.runId)!)?.includes("Docs fixed"));
+  const completedPlan = planIn(cardWrites(f).at(-1)?.args);
+  assert.equal(completedPlan.title, "Fix CI — 2/4 complete");
+  assert.deepEqual(planRows(completedPlan), [
+    [`${child.runId}:s1`, "Patch docs", "complete"],
+    [`${child.runId}:s2`, "Run tests", "complete"],
+    [`${child.runId}:s3`, "Rerun workflow", "error"],
+    [`${child.runId}:s4`, "Notify team", "error"],
+  ]);
+  assert.match(JSON.stringify(completedPlan.tasks[1].output), /Docs fixed/);
+  assert.match(JSON.stringify(completedPlan.tasks[2].details), /Not completed/);
+  assert.match(JSON.stringify(completedPlan.tasks[3].details), /Waiting on GitHub/);
+
+  // Case 1b: completed child with NO in_progress step and trailing pending step attaches output to the last complete row (not the error row).
+  const noActive = { ...researchChild(), runId: "no-active-run", childSessionId: "no-active-session" };
+  await publish({ type: "spawned", child: noActive });
+  await publish(planProgressEvent(noActive, {
+    planTitle: "Check CI",
+    steps: [
+      { id: "s1", title: "Patch docs", status: "complete" },
+      { id: "s2", title: "Rerun workflow", status: "pending" },
+    ],
+  }));
+  await publish({ type: "ended", child: { ...noActive, status: "completed", endedAt: Date.now(), resultText: "Docs patched" } });
+  await until(() => f.messages.get(f.cardIds.get(noActive.runId)!)?.includes("Docs patched"));
+  const noActivePlan = planIn(cardWrites(f).at(-1)?.args);
+  assert.equal(noActivePlan.title, "Check CI — 1/2 complete");
+  assert.match(JSON.stringify(noActivePlan.tasks[0].output), /Docs patched/);
+  assert.equal(noActivePlan.tasks[1].output, undefined, "successful output must not land on an unreached error row");
+
+  // Case 2: boot-interrupted child not in memory hydrates planTitle and steps from telemetry and updates cardMessageId.
+  const existingTs = "1725550099.000100";
+  f.messages.set(existingTs, "stale card");
+  const recovered = {
+    ...researchChild(),
+    runId: "boot-interrupted-run",
+    childSessionId: "boot-interrupted-session",
+    status: "interrupted" as const,
+    cardMessageId: existingTs,
+    endedAt: Date.now(),
+    error: "Daemon restarted",
+    telemetry: {
+      planTitle: "Ship release",
+      steps: [
+        { id: "a", title: "Build", status: "complete" },
+        { id: "b", title: "Verify", status: "in_progress" },
+        { id: "c", title: "Publish", status: "pending" },
+      ],
+    },
+  } as ChildRunInfo;
+  await publish({ type: "ended", child: recovered });
+  await until(() => f.messages.get(existingTs)?.includes("Daemon restarted"));
+  const update = cardWrites(f).at(-1)!;
+  assert.equal(update.method, "chat.update");
+  assert.equal(update.args.ts, existingTs);
+  const recoveredPlan = planIn(update.args);
+  assert.equal(recoveredPlan.title, "Interrupted · Ship release — 1/3 complete");
+  assert.deepEqual(planRows(recoveredPlan), [
+    ["boot-interrupted-run:a", "Build", "complete"],
+    ["boot-interrupted-run:b", "Verify", "error"],
+    ["boot-interrupted-run:c", "Publish", "error"],
+  ]);
+  assert.match(JSON.stringify(recoveredPlan.tasks[2].details), /Interrupted/);
+});
+
+test("progressCards suppresses delegation bookkeeping tools and labels OODA tools without leaking names", async (t) => {
+  const f = fixture(t, { progressCards: true, streamBufferSize: 1, streamThrottleMs: 0 });
+  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
+  const turn1 = gate();
+  const turn2 = gate();
+  let turnNum = 0;
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts: `stream-${turnNum}` };
+    if (method === "chat.stopStream") return { ok: true, message: { ts: `stream-${turnNum}` } };
+  };
+  f.controls.dispatch = async (input) => {
+    turnNum++;
+    if (turnNum === 1) {
+      for (const name of ["spawn_orchestrator", "orchestrator_status", "subagents", "report_progress"]) {
+        input.onEvent?.({ type: "tool_start", toolCallId: `quiet-${name}`, toolName: name, args: {} });
+        input.onEvent?.({ type: "tool_end", toolCallId: `quiet-${name}`, toolName: name, isError: false, durationMs: 1 });
+      }
+      input.onEvent?.({ type: "delta", text: "Checking now." });
+      await turn1.promise;
+      return done(input, "Checking now.");
+    }
+    for (const [id, name] of [
+      ["c1", "read_file"], ["c2", "process"], ["c3", "codemode"], ["c4", "browser_exec"], ["c5", "macos_exec"],
+    ] as const) {
+      input.onEvent?.({ type: "tool_start", toolCallId: id, toolName: name, args: {} });
+      input.onEvent?.({ type: "tool_end", toolCallId: id, toolName: name, isError: false, durationMs: 1 });
+    }
+    await turn2.promise;
+    return done(input, "Verified.");
+  };
+  await f.start();
+
+  // Turn 1: pure delegation/status tools produce zero plan_update/task_update chunks.
+  try {
+    await f.emit(event("1725550000.000001", { type: "app_mention", text: "<@B123> check" }));
+    await until(() => writes().some(({ method }) => method === "chat.startStream"));
+  } finally {
+    turn1.resolve();
+  }
+  await until(() => writes().some(({ method }) => method === "chat.stopStream"));
+  const turn1Chunks = writes().flatMap(({ args }) => (args.chunks as Array<{ type: string }> | undefined) ?? []);
+  assert.ok(!turn1Chunks.some(({ type }) => type === "plan_update" || type === "task_update"));
+
+  // Turn 2: real OODA tools emit human-readable safe labels without leaking raw tool names.
+  const beforeTurn2 = writes().length;
+  try {
+    await f.emit(event("1725550000.000002", { type: "app_mention", text: "<@B123> verify" }));
+    await until(() => writes().slice(beforeTurn2).some(({ method }) => method === "chat.startStream"));
+  } finally {
+    turn2.resolve();
+  }
+  await until(() => writes().slice(beforeTurn2).some(({ method }) => method === "chat.stopStream"));
+  const turn2Writes = writes().slice(beforeTurn2);
+  const taskTitles = turn2Writes.flatMap(({ args }) => (args.chunks as Array<{ type: string; title?: string }> | undefined) ?? [])
+    .filter(({ type }) => type === "task_update")
+    .map(({ title }) => title);
+  assert.deepEqual(taskTitles, ["Read a file", "Ran a command", "Ran a script", "Used the browser", "Used macOS"]);
+  assert.doesNotMatch(JSON.stringify(turn2Writes.map(({ args }) => args)), /read_file|codemode|browser_exec|macos_exec/);
+});

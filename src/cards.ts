@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { raceAbort, startTimer, type ChildLifecycleEvent, type ChildRunInfo, type OodaHostContext } from "@unblocklabs/ooda-sdk";
 import type { SlackConfig } from "./config.js";
 import { boundedText, createSignalClient, isPermanentUpdateRejection, isRateLimited, MAX_TEXT, plainSection, postSlack, slackError, withTimeoutSignal, writeSlack, type SlackBlocks, type SlackPosting } from "./outbound.js";
-import { fitTitle, normalizeTaskStatus, PLAN_MAX_TASKS, planBlock, richText, safeOperation, taskLine, windowTasks, type PlanTask, type TaskStatus } from "./plan.js";
+import { fitTitle, normalizeTaskStatus, PLAN_MAX_TASKS, planBlock, QUIET_CARD_TOOLS, richText, safeOperation, taskLine, windowTasks, type PlanTask, type TaskStatus } from "./plan.js";
 import { SlackMessageSlot } from "./slot.js";
 
 type TerminalEdit = {
@@ -161,12 +161,25 @@ function planModel(card: ChildCard, cfg: SlackConfig, ended: boolean) {
   }
   if (ended) {
     const settled: TaskStatus = child.status === "completed" ? "complete" : "error";
-    let terminal = tasks.length - 1;
+    const unreachedDetails = child.status === "completed" ? "Not completed" : terminalLabel(child.status);
+    let lastInProgress = -1;
+    let lastComplete = -1;
     tasks = tasks.map((task, index) => {
-      if (task.status !== "in_progress") return task;
-      terminal = index;
-      return { ...task, status: settled };
+      if (task.status === "in_progress") {
+        lastInProgress = index;
+        if (settled === "complete") lastComplete = index;
+        return { ...task, status: settled };
+      }
+      if (task.status === "pending") {
+        // Slack keeps the plan card spinning as long as any task remains pending.
+        return { ...task, status: "error", details: task.details ?? unreachedDetails };
+      }
+      if (task.status === "complete") lastComplete = index;
+      return task;
     });
+    const terminal = lastInProgress >= 0 ? lastInProgress
+      : child.status === "completed" ? lastComplete
+      : tasks.length - 1;
     // A worker the card outlived did not finish, whatever the card's own outcome.
     workers = workers.map((task) => task.status === "in_progress" ? { ...task, status: "error", details: "Stopped" } : task);
     const output = outcomeText(child, cfg);
@@ -214,10 +227,8 @@ function cardContent(card: ChildCard, cfg: SlackConfig, ended: boolean, style: S
   return { ...base, key, block, text: boundedText(parts.join("\n"), MAX_TEXT), sections: parts.map(plainSection) as SlackBlocks };
 }
 
-/** Reads structured plan steps from SDK builds that forward them on progress events. */
-function planUpdate(event: ProgressEvent): Pick<PlanSnapshot, "steps" | "planTitle"> & { hasSteps: boolean; hasTitle: boolean } {
-  const rawSteps: unknown = "steps" in event ? event.steps : undefined;
-  const rawTitle: unknown = "planTitle" in event ? event.planTitle : undefined;
+/** Normalizes structured plan steps and title from a progress event or persisted child telemetry. */
+function parsePlanFields(rawSteps: unknown, rawTitle: unknown): Pick<PlanSnapshot, "steps" | "planTitle"> & { hasSteps: boolean; hasTitle: boolean } {
   const hasSteps = Array.isArray(rawSteps);
   const steps = hasSteps ? rawSteps.flatMap((item: unknown): PlanStep[] => {
     if (!item || typeof item !== "object") return [];
@@ -232,6 +243,21 @@ function planUpdate(event: ProgressEvent): Pick<PlanSnapshot, "steps" | "planTit
   const hasTitle = typeof rawTitle === "string" || rawTitle === null;
   const planTitle = typeof rawTitle === "string" && rawTitle.trim() ? rawTitle.trim() : undefined;
   return { hasSteps, steps: steps?.length ? steps : undefined, hasTitle, planTitle };
+}
+
+/** Reads structured plan steps from SDK builds that forward them on progress events. */
+function planUpdate(event: ProgressEvent): Pick<PlanSnapshot, "steps" | "planTitle"> & { hasSteps: boolean; hasTitle: boolean } {
+  return parsePlanFields("steps" in event ? event.steps : undefined, "planTitle" in event ? event.planTitle : undefined);
+}
+
+/** Hydrates persisted plan state from child telemetry when a card was not in memory (e.g. after restart). */
+function hydratePlanFromChild(card: ChildCard, child: ChildRunInfo): void {
+  const telemetry = "telemetry" in child && child.telemetry && typeof child.telemetry === "object"
+    ? child.telemetry as { steps?: unknown; planTitle?: unknown } : undefined;
+  if (!telemetry) return;
+  const plan = parsePlanFields(telemetry.steps, telemetry.planTitle);
+  if (card.steps === undefined && plan.hasSteps) card.steps = plan.steps;
+  if (card.planTitle === undefined && plan.hasTitle) card.planTitle = plan.planTitle;
 }
 
 function snapshot(card: ChildCard): PlanSnapshot {
@@ -428,6 +454,7 @@ export class ChildCardPresenter {
       pastMilestones: [], droppedMilestones: 0, workers: new Map(),
     };
     card.child = child;
+    hydratePlanFromChild(card, child);
     this.cards.set(key, card);
     if (event.type === "ended") {
       card.state = { kind: "terminalPending", operationId: randomUUID(), attempts: 0, nextAttemptAt: 0 };
@@ -450,7 +477,7 @@ export class ChildCardPresenter {
       && (legacyStart !== undefined || event.toolName !== undefined));
     if (started || ended) {
       const toolName = event.toolName ?? legacyStart ?? "";
-      if (toolName === "report_progress") return;
+      if (QUIET_CARD_TOOLS.has(toolName)) return;
       // A successful wrapper end must not hide more useful nested tool activity.
       if (toolName === "codemode" && ended && target.operation && !event.isError) return;
       target.operation = safeOperation(toolName, ended, ended && event.isError);
