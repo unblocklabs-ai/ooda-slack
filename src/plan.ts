@@ -44,13 +44,7 @@ export function richText(text: string | undefined, max: number): RichTextBlock |
 
 /** Card/outcome bookkeeping tools that should never overwrite a child card's live operation line. */
 export const QUIET_CARD_TOOLS: ReadonlySet<string> = new Set([
-  "report_progress", "report_outcome", "progress_card",
-]);
-
-/** Internal delegation/status/card bookkeeping tools that should not stamp noisy "1/1 complete" plan headers on chat replies. */
-export const QUIET_REPLY_TOOLS: ReadonlySet<string> = new Set([
-  "spawn_orchestrator", "message_orchestrator", "orchestrator_status", "resolve_orchestrator",
-  "sessions_spawn", "subagents", ...QUIET_CARD_TOOLS,
+  "report_progress", "report_outcome",
 ]);
 
 /** Never render tool names or args directly. */
@@ -74,10 +68,6 @@ export function safeOperation(toolName: string, ended: boolean, isError?: boolea
   }
 }
 
-export function planProgress(tasks: readonly Pick<PlanTask, "status">[]): string {
-  return `${tasks.filter(({ status }) => status === "complete").length}/${tasks.length} complete`;
-}
-
 /** Keeps the most recent tasks when a plan would exceed Slack's task ceiling. */
 export function windowTasks<T>(tasks: readonly T[], room = PLAN_MAX_TASKS): T[] {
   return tasks.length > room ? tasks.slice(tasks.length - room) : [...tasks];
@@ -96,15 +86,19 @@ export function taskCard(task: PlanTask, limits: { title: number; body: number }
   };
 }
 
+/** Below this many characters a shortened label stops identifying its task. */
+const MIN_TITLE_LABEL = 12;
+
 /**
- * Formats a plan title with an optional label, shortening the label (never the progress count or status)
- * so the whole title fits `limit`. `0` means no local limit.
+ * Fits `before + label + after` within `limit` (`0` means no local limit). The label is shortened first; when too
+ * little of it would remain, the progress suffix and then the status prefix are dropped instead of the label.
  */
-export function fitTitle(format: (label?: string) => string, label: string | undefined, limit: number): string {
-  const full = format(label);
-  if (!label || !limit || full.length <= limit) return boundedText(full, limit);
-  const room = label.length - (full.length - limit);
-  return boundedText(room > 1 ? format(boundedText(label, room)) : format(), limit);
+export function fitTitle(label: string, limit: number, before = "", after = ""): string {
+  for (const [prefix, suffix] of [[before, after], [before, ""]]) {
+    const room = limit - prefix.length - suffix.length;
+    if (!limit || label.length <= room || room >= MIN_TITLE_LABEL) return `${prefix}${boundedText(label, limit && room)}${suffix}`;
+  }
+  return boundedText(label, limit);
 }
 
 /** Slack rejects a plan whose task IDs repeat, so later duplicates get `:2`, `:3`… within the ID ceiling. */

@@ -58,7 +58,8 @@ export interface SlackConfig {
   streamBufferSize: number;
   streamThrottleMs: number;
   replyFlushTimeoutMs: number;
-  progressCards: boolean;
+  /** @deprecated Accepted so existing configs keep loading; Mouth tool-call plans were removed and this has no effect. */
+  progressCards?: boolean;
   subagentCards: boolean;
   subagentCardStyle: "plan" | "task_card" | "section";
   subagentCardDelayMs: number;
@@ -177,7 +178,7 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     streamBufferSize: number("streamBufferSize", 20),
     streamThrottleMs: timer("streamThrottleMs", 1000),
     replyFlushTimeoutMs: timer("replyFlushTimeoutMs", 10_000),
-    progressCards: boolean(raw.progressCards) ?? false,
+    progressCards: boolean(raw.progressCards),
     subagentCards: boolean(raw.subagentCards) ?? false,
     subagentCardStyle: choice(raw.subagentCardStyle, ["plan", "task_card", "section"]) ?? "plan",
     subagentCardDelayMs: timer("subagentCardDelayMs", 2500),

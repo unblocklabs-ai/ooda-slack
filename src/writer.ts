@@ -63,10 +63,8 @@ export class ReplyWriter {
       channel: target.channelId, thread_ts: target.threadId,
       recipient_team_id: recipient.teamId, recipient_user_id: recipient.userId,
       buffer_size: this.config.streamBufferSize || undefined,
-      // Tool progress streams as one native plan timeline above the reply text.
-      ...(this.config.progressCards && { task_display_mode: "plan" }),
     });
-    return { streamer, record: beginSlackWrite(this.host, this.source, target, "post") };
+    return { streamer, record: beginSlackWrite(this.host, this.source, target, "post", undefined, { hasText: true }) };
   }
 
   async post(text: string, operationId: string, signal: AbortSignal): Promise<string> {

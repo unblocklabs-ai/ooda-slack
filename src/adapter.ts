@@ -12,7 +12,7 @@ import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
 import { formatSlackText } from "./mrkdwn.js";
-import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting } from "./outbound.js";
+import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting, type SlackReceiptDetails } from "./outbound.js";
 import { SlackReply } from "./reply.js";
 import { ReplyWriter, type ReplyTargetClaim } from "./writer.js";
 
@@ -106,6 +106,7 @@ export class SlackAdapter implements OodaMedium {
   constructor(host: OodaHostContext) {
     this.host = host;
     this.cfg = normalizeSlackConfig(host.pluginConfig, host.stateDir);
+    if (this.cfg.progressCards) host.logger.warn("Slack progressCards is deprecated and has no effect; remove it from the config");
     this.web = new WebClient(this.cfg.botToken);
     this.postWeb = postClient(writeToken(this.cfg));
     this.userWeb = this.cfg.userToken ? new WebClient(this.cfg.userToken) : undefined;
@@ -745,13 +746,13 @@ export class SlackAdapter implements OodaMedium {
             this.host.logger.warn("Slack failure reply could not be delivered", { slackError: slackError(finishError) }));
           return;
         }
-        await reply.finish("Could not complete this turn.", false, true).catch((error: unknown) =>
+        await reply.finish("Could not complete this turn.").catch((error: unknown) =>
           this.host.logger.warn("Slack failure reply could not be delivered", { slackError: slackError(error) }));
         throw error;
       }
       stopPresence();
       writer.setRunId(result.runId);
-      await reply.finish(result.text || (result.aborted ? "Turn cancelled." : ""), result.noReply, result.aborted === true);
+      await reply.finish(result.text || (result.aborted ? "Turn cancelled." : ""), result.noReply);
     } finally {
       stopPresence();
       releaseParent();
@@ -772,13 +773,13 @@ export class SlackAdapter implements OodaMedium {
 
   async write<T extends WebAPICallResult>(
     source: DeliverySource, target: MediumDeliveryTarget, action: "update" | "delete" | "upload",
-    call: () => Promise<T>, messageId?: string,
+    call: () => Promise<T>, messageId?: string, details?: SlackReceiptDetails,
   ): Promise<T> {
     assertSlackAccount(target, this.cfg.accountId);
     const address = { ...target, accountId: this.cfg.accountId };
     let result: T;
     try {
-      result = await writeSlack(this.host, source, address, action, call, messageId);
+      result = await writeSlack(this.host, source, address, action, call, messageId, undefined, details);
     } catch (error) {
       if (action === "upload" && address.threadId && !isDefiniteCreateRejection(error)) {
         this.invalidateThreadMiss(address.channelId, address.threadId, address.accountId);

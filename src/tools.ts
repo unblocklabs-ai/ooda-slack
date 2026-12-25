@@ -1,16 +1,16 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { WebAPICallResult } from "@slack/web-api";
-import type { JsonSchemaObject, OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, MediumDeliveryTarget, OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { SlackAdapter } from "./adapter.js";
 import type { SlackFile } from "./classify.js";
 import { expandHome } from "./config.js";
 import { downloadSlackFile } from "./files.js";
-import type { SlackConfig } from "./config.js";
-import { boundedText, MAX_TEXT, parseSlackAddress, plainSection, slackBlocks, slackError, withTimeoutSignal, type SlackBlocks } from "./outbound.js";
-import { fitTitle, normalizeTaskStatus, planBlock, planProgress, taskLine, windowTasks, type PlanTask } from "./plan.js";
+import { parseSlackAddress, slackBlocks, withTimeoutSignal, type SlackBlocks } from "./outbound.js";
 
 const string: JsonSchemaObject = { type: "string" };
+const SAME_THREAD_HINT = "Posted to the user's thread. "
+  + "Return your report and remaining artifacts to your parent instead of summarizing here.";
 const addressing = { channel: string, target: string, threadId: string, ts: string };
 
 function schema(actions: string[], properties: Record<string, JsonSchemaObject>): JsonSchemaObject {
@@ -44,81 +44,9 @@ function jsonResult(value: Record<string, unknown>): ToolExecutionResult {
   return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
 }
 
-function apiResult(response: WebAPICallResult): ToolExecutionResult {
+function apiResult(response: WebAPICallResult, extra?: Record<string, unknown>): ToolExecutionResult {
   if (!response.ok) throw new Error(response.error ?? "Slack API call failed");
-  return jsonResult({ ...response });
-}
-
-function progressSteps(value: unknown, fallback: PlanTask["status"]) {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) throw new Error("steps must be an array");
-  return value.map((step: unknown, index) => {
-    if (typeof step === "string") {
-      if (!step.trim()) throw new Error("Each step needs a title");
-      const task: PlanTask = { id: `step-${index + 1}`, title: step.trim(), status: fallback };
-      return { task, label: step.trim() };
-    }
-    if (!step || typeof step !== "object") throw new Error("Each step needs a title");
-    const record = step as Record<string, unknown>;
-    const field = (key: string) => typeof record[key] === "string" && record[key].trim() ? record[key].trim() : undefined;
-    const title = field("title") ?? field("label");
-    if (!title) throw new Error("Each step needs a title");
-    const id = field("id") ?? (typeof record.id === "number" && Number.isFinite(record.id) ? String(record.id) : `step-${index + 1}`);
-    const details = field("details");
-    const output = field("output");
-    const task: PlanTask = {
-      id, title, status: normalizeTaskStatus(record.status, fallback),
-      ...(details && { details }), ...(output && { output }),
-    };
-    return { task, label: title, rawStatus: field("status") };
-  });
-}
-
-/** One progress card state, as a native plan block, plain sections, and notification text. */
-function progressCardContent(params: Record<string, unknown>, action: "create" | "update" | "complete",
-  style: "plan" | "section", cfg: SlackConfig) {
-  const text = optionalString(params, "text")?.trim();
-  const rawTitle = optionalString(params, "title")?.trim();
-  const title = rawTitle ?? "Progress";
-  const fallback = action === "complete" ? "complete" : "pending";
-  const rawStatus = optionalString(params, "status")?.trim();
-  const status = rawStatus ?? (action === "complete" ? "Complete" : "In progress");
-  const steps = progressSteps(params.steps, fallback);
-  const limits = { title: cfg.taskCardTitleMaxChars, body: cfg.taskCardBodyMaxChars };
-
-  // The legacy section card keeps its original layout.
-  const heading = `${title} — ${status}`;
-  const legacySteps = steps.map(({ label, rawStatus: state }) => `• ${label}${state ? ` — ${state}` : ""}`);
-  const body = [text, ...legacySteps].filter(Boolean).join("\n");
-  const sections = [plainSection(heading), ...(body ? [plainSection(body)] : [])];
-
-  let tasks = steps.map(({ task }) => task);
-  let planTitle = title;
-  if (tasks.length) {
-    const progress = planProgress(tasks);
-    const label = rawTitle === "Progress" ? undefined : rawTitle;
-    planTitle = fitTitle((name) => name ? `${name} (${progress})` : progress, label, limits.title);
-  } else {
-    tasks = [{
-      id: "progress", title, status: normalizeTaskStatus(rawStatus, action === "complete" ? "complete" : "in_progress"),
-      ...(text && { details: text }),
-    }];
-  }
-  const plan = [
-    ...(text && steps.length ? [plainSection(text)] : []),
-    planBlock(planTitle, tasks, limits),
-  ];
-  if (style === "section") return { blocks: sections, fallback: sections, text: boundedText([heading, body].filter(Boolean).join("\n"), MAX_TEXT) };
-  if (!steps.length) return { blocks: plan, fallback: sections, text: boundedText([heading, text].filter(Boolean).join("\n"), MAX_TEXT) };
-  // The section fallback carries the same bounded rows as the plan, including each step's details and output.
-  const rows = windowTasks(tasks).map((task) => {
-    const details = task.details && boundedText(task.details, limits.body);
-    const output = task.output && boundedText(task.output, limits.body);
-    const line = taskLine({ title: boundedText(task.title, limits.title), status: task.status, ...(details && { details }) });
-    return output ? `${line}\n${output}` : line;
-  }).join("\n");
-  const parts = [planTitle, text, rows].filter((part): part is string => Boolean(part));
-  return { blocks: plan, fallback: parts.map(plainSection), text: boundedText(parts.join("\n"), MAX_TEXT) };
+  return jsonResult({ ...response, ...extra });
 }
 
 export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
@@ -139,8 +67,14 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
     }
     const channelId = address ? ("channelId" in address ? address.channelId : address.userId) : current.channelId ?? undefined;
     const explicitThread = optionalString(params, "threadId");
+    // A subagent has no implicit Slack route, but its principal still carries the thread it was spawned from.
+    const origin = current.channelId ? current : ctx.principal;
     return {
       explicitThread, channelId, rawAddress,
+      /** Non-blocking guidance for a subagent that wrote into the thread it came from. Cron has no parent to report to. */
+      hint: (target: MediumDeliveryTarget) => ctx.lane === "subagent" && origin.channelId
+        && target.channelId === origin.channelId && (target.threadId ?? null) === (origin.threadId ?? null)
+        ? { hint: SAME_THREAD_HINT } : undefined,
       target: () => ({
         channelId: required(channelId, "channel or target"),
         threadId: explicitThread ?? (channelId === current.channelId ? current.threadId : undefined),
@@ -177,9 +111,10 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
           const dest = route();
           const body = blocks();
           const text = textOrBlocks(get("text"), body);
-          const posts = await adapter.withReplyTarget(dest.target(), ctx, dest.explicitThread, (target, confirm) =>
+          const requested = dest.target();
+          const posts = await adapter.withReplyTarget(requested, ctx, dest.explicitThread, (target, confirm) =>
             adapter.send({ ...target, channelId: dest.rawAddress ?? target.channelId }, text, body, ctx, confirm));
-          return jsonResult({ ...posts[0], messageIds: posts.map((post) => post.ts) });
+          return jsonResult({ ...posts[0], messageIds: posts.map((post) => post.ts), ...dest.hint(requested) });
         }
         case "read": {
           const dest = route();
@@ -213,16 +148,16 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
         case "upload-file": {
           const dest = route();
           const file = path.resolve(ctx.workspace, expandHome(required(get("path"), "path")));
-          return adapter.withReplyTarget(dest.target(), ctx, dest.explicitThread, async (target, confirm) => {
-            const upload = {
-              file, filename: get("name") ?? path.basename(file), channel_id: target.channelId,
-              initial_comment: get("text"),
-            };
+          const requested = dest.target();
+          return adapter.withReplyTarget(requested, ctx, dest.explicitThread, async (target, confirm) => {
+            const text = get("text");
+            const filename = get("name") ?? path.basename(file);
+            const upload = { file, filename, channel_id: target.channelId, initial_comment: text };
             const response = await adapter.write(ctx, target, "upload", () => web.files.uploadV2(
               target.threadId ? { ...upload, thread_ts: target.threadId } : upload,
-            ));
+            ), undefined, { hasText: Boolean(text?.trim()), fileName: filename });
             confirm?.();
-            return apiResult(response);
+            return apiResult(response, dest.hint(requested));
           });
         }
         case "edit": {
@@ -242,51 +177,5 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
     },
   };
 
-  const progressCard: OodaTool = {
-    name: "progress_card",
-    label: "Slack Progress Card",
-    description: "Create a Slack progress card (a native plan with one task row per step), then update or complete it with the returned ts. "
-      + "Send the full card state on each call. Step status: pending, in_progress, complete or error.",
-    parameters: schema(["create", "update", "complete"], {
-      title: string, status: string, text: string,
-      style: { type: "string", enum: ["plan", "section"] },
-      steps: {
-        type: "array",
-        items: {
-          anyOf: [string, {
-            type: "object",
-            properties: { id: string, label: string, title: string, status: string, details: string, output: string },
-          }],
-        },
-      },
-    }),
-    async execute(params, ctx) {
-      const action = params.action;
-      if (action !== "create" && action !== "update" && action !== "complete") throw new Error("Unknown progress_card action");
-      const style = params.style ?? "plan";
-      if (style !== "plan" && style !== "section") throw new Error('style must be "plan" or "section"');
-      const route = destination(params, ctx);
-      const target = route.target();
-      const card = progressCardContent(params, action, style, adapter.config);
-      const { blocks, fallback } = card;
-      // Workspaces or clients without plan blocks still get the same card as plain sections.
-      const withFallback = async <T>(send: (blocks: SlackBlocks) => Promise<T>): Promise<T> => {
-        try {
-          return await send(blocks);
-        } catch (error) {
-          const code = slackError(error);
-          if (blocks === fallback || (code !== "invalid_blocks" && code !== "invalid_blocks_format")) throw error;
-          return send(fallback);
-        }
-      };
-      if (action === "create") {
-        const [post] = await adapter.withReplyTarget(target, ctx, route.explicitThread, (replyTarget, confirm) =>
-          withFallback((body) => adapter.send(replyTarget, card.text, body, ctx, confirm)));
-        return apiResult(post);
-      }
-      const ts = required(optionalString(params, "ts"), "ts");
-      return apiResult(await withFallback((body) => adapter.update(target, ts, card.text, body, ctx)));
-    },
-  };
-  return [message, progressCard];
+  return [message];
 }
