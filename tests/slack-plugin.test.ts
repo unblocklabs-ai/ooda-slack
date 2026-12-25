@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
 import { text as readStreamText } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,7 +12,7 @@ import { ErrorCode, WebClient, type WebAPICallResult, type WebAPIRateLimitedErro
 import { MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, ChildLifecycleEvent, ChildRunInfo, DispatchAcceptedTurnInput, IngestMessageInput, OodaHostContext,
-  OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, SignalInput, ToolCallContext, WakeContributor,
+  OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, SessionRecord, SignalInput, ToolCallContext, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig, type SlackDirectory } from "@unblocklabs/ooda-slack";
 import { SlackMessageSlot } from "../dist/slot.js";
@@ -68,6 +68,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
   const calls: { method: string; args: Record<string, unknown>; at: number; token?: string; client?: WebClient }[] = [];
   const messages = new Map<string, string>();
   const cardIds = new Map<string, string>();
+  const parentSessions = new Map<string, Pick<SessionRecord, "lane" | "sessionKey">>();
   const childListeners = new Set<(event: ChildLifecycleEvent) => void | Promise<void>>();
   const controls = {
     beforeCommit: (_input: IngestMessageInput) => {},
@@ -149,7 +150,14 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
     logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
     transcripts: {
       ...{ dbPath: "", readerModuleUrl: "", eventsSince, listOutboundIntents: missing },
-      agentId: "agent", listSessions: missing, getSession: missing,
+      agentId: "agent", listSessions: missing,
+      getSession: (sessionId) => {
+        const session = parentSessions.get(sessionId);
+        return session ? {
+          sessionId, conversationId: "conversation", parentSessionId: null, activeLeafEventId: null, rewriteGeneration: "0",
+          status: "active", title: null, createdAt: 0, updatedAt: 0, ...session,
+        } : null;
+      },
       readActiveBranch: (sessionId) => {
         const session = host.transcripts.getSessionByKey(sessionId.slice("session:".length));
         const events = eventsSince({ sessionId });
@@ -228,10 +236,10 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
     });
     return acked.promise;
   }
-  function tool(name: string, params: Record<string, unknown>, input = dispatches[0]) {
+  function tool(name: string, params: Record<string, unknown>, input = dispatches[0], overrides: Partial<ToolCallContext> = {}) {
     const ctx: ToolCallContext = {
       agentId: "agent", runId: "run-1", sessionId: input.sessionId, conversationId: "conversation",
-      sessionKey: input.sessionKey, principal: input.principal, lane: "user", workspace: stateDir,
+      sessionKey: input.sessionKey, principal: input.principal, lane: "user", workspace: stateDir, ...overrides,
     };
     const registeredTool = tools.get(name);
     assert.ok(registeredTool);
@@ -240,7 +248,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
   }
   return {
     host, log, warnings, controls, committed, receipts, dispatches, running, steers, intents, calls, messages, cardIds, childListeners,
-    contributors,
+    contributors, parentSessions, tools,
     get directory() { return capabilities.get("slack.directory") as SlackDirectory | undefined; },
     emit, tool, get medium() { return registered[0]; }, get connects() { return connects; }, get disconnects() { return disconnects; },
     async start() { await setup; assert.equal(registered[0].id, "slack"); await registered[0].start(); log.length = 0; },
@@ -1180,7 +1188,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     f.emit();
     await until(() => f.calls.some(({ method }) => method === "chat.postMessage"));
     assert.deepEqual(f.log.slice(-2), ["intent:in_flight", "chat.postMessage"]);
-    assert.equal(f.calls.at(-1)?.args.text, "*hello*\n\nRunning: lookup");
+    assert.equal(f.calls.at(-1)?.args.text, "*hello*");
     const update = f.dispatches[0].onEvent;
     update?.({ type: "tool_end", toolCallId: "lookup", toolName: "lookup", isError: false, durationMs: 1 });
     update?.({ type: "delta", text: " and" });
@@ -1191,7 +1199,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     releasePost.resolve();
     await until(() => f.calls.some(({ method }) => method === "chat.update"));
     const edit = f.calls.find(({ method }) => method === "chat.update");
-    assert.equal(edit?.args.text, "*hello* and done\n\nCompleted: lookup ×1");
+    assert.equal(edit?.args.text, "*hello* and done");
     assert.ok(edit && edit.at - releasedAt >= 35, "live write ran before throttle window");
     assert.equal(f.intents[1].status, "committed");
     assert.equal(f.intents[1].runId, undefined, "first draft completed before dispatch returned");
@@ -1491,7 +1499,7 @@ test("presence re-arms on the first event after a turn waited longer than the de
 });
 
 test("native DM streaming uses the sender's attested team and commits raw markdown without progress footers", async (t) => {
-  const f = fixture(t, { progressCards: false, subagentCards: true, streamThrottleMs: 60_000 });
+  const f = fixture(t, { subagentCards: true, streamThrottleMs: 60_000 });
   const start = gate();
   const turn = gate();
   const first = "**Looking up your order**";
@@ -1537,7 +1545,7 @@ test("native DM streaming uses the sender's attested team and commits raw markdo
   assert.equal(opened.thread_ts, threadTs);
   assert.equal(opened.recipient_team_id, "TEXTERNAL");
   assert.equal(opened.recipient_user_id, "U123");
-  assert.equal(opened.task_display_mode, undefined, "without progressCards the stream keeps Slack's default task display");
+  assert.equal(opened.task_display_mode, undefined, "the stream keeps Slack's default task display");
   assert.equal(appended.ts, ts);
   assert.equal(stopped.ts, ts);
   assert.deepEqual([opened.chunks, appended.chunks, stopped.chunks], [first, next, tail].map((text) => [{ type: "markdown_text", text }]));
@@ -1863,8 +1871,12 @@ test("reply creates, edits and extra chunks keep their initial write token and f
   assert.equal([...f.messages.values()].join(""), "*final* " + suffix);
 });
 
-function researchChild(): ChildRunInfo {
+// Newer harnesses compute `surface`; SDK 0.0.44 does not declare it or telemetry yet.
+type TestChild = ChildRunInfo & { surface?: "card" | "none"; telemetry?: Record<string, unknown> };
+
+function researchChild(): TestChild {
   return {
+    surface: "card",
     runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "Research", task: "Find it",
     runner: "fixture", model: null, status: "running", medium: "slack", accountId: "default", channelId: "C123", threadId: "1.0",
     cardMessageId: null, startedAt: Date.now(), endedAt: null, resultText: null, error: null,
@@ -2920,14 +2932,9 @@ test("registered Slack tools use the reloadable user token for reads and the bot
   assert.equal(await readFile(path, "utf8"), "fixture");
   await call("upload-file", { path });
   assert.equal(f.calls.at(-1)?.args.thread_ts, "1.0");
-  const card = await f.tool("progress_card", { action: "create", style: "section", title: "Build", steps: ["Compile"] });
-  const cardTs = card.details?.ts;
-  await f.tool("progress_card", { action: "update", style: "section", ts: cardTs, title: "Build", steps: [{ label: "Compile", status: "OK" }] });
-  assert.match(String(f.calls.at(-1)?.args.text), /Compile — OK/);
-  await f.tool("progress_card", { action: "complete", style: "section", ts: cardTs, title: "Build" });
-  assert.equal(f.messages.get(String(cardTs)), "Build — Complete");
+  assert.deepEqual([...f.tools.keys()], ["message"]);
   const committed = f.intents.filter(({ status }) => status === "committed");
-  assert.deepEqual(committed.map(({ platformReceipt }) => platformReceipt?.action), ["post", "update", "delete", "upload", "post", "update", "update"]);
+  assert.deepEqual(committed.map(({ platformReceipt }) => platformReceipt?.action), ["post", "update", "delete", "upload"]);
   assert.ok(committed.every(({ runId }) => runId === "run-1"));
   assert.equal(new Set(committed.map(({ operationId }) => operationId)).size, committed.length);
   const readMethods = new Set(["conversations.history", "conversations.replies", "users.info", "users.list", "reactions.get"]);
@@ -3592,13 +3599,13 @@ test("plan cards render report_progress steps with a live Working row and X/Y co
   await f.start();
   await publish({ type: "spawned", child });
   assert.deepEqual(planRows(planIn(cardWrites(f)[0].args)), [[child.runId, "Research", "in_progress"]]);
-  assert.equal(planIn(cardWrites(f)[0].args).title, "0/1 complete");
+  assert.equal(planIn(cardWrites(f)[0].args).title, "Research — 0/1 complete");
 
   await publish(planProgressEvent(child, { statusText: "[plan] Two steps", steps: [
     { id: "gather", title: "Gather sources", status: "in_progress" }, { id: "write", title: "Write report", status: "pending" },
   ] }));
   let plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.equal(plan.title, "0/2 complete");
+  assert.equal(plan.title, "Research — 0/2 complete");
   assert.deepEqual(planRows(plan), [
     [`${child.runId}:working`, "Working", "pending"],
     [`${child.runId}:gather`, "Gather sources", "in_progress"],
@@ -3649,72 +3656,8 @@ test("plan cards fall back to sections on invalid_blocks and report failure with
     ["chat.postMessage", "plan"], ["chat.postMessage", "section"], ["chat.update", "section"], ["chat.update", "section"],
   ]);
   assert.equal(f.messages.get(f.cardIds.get(child.runId)!),
-    "Research — failed\nFailed · 1/2 complete\n✓ Gather\n✗ Write — Section 2\nTimed out");
-  assert.match(JSON.stringify(cardWrites(f).at(-1)?.args.blocks), /Failed · 1\/2 complete\\n✓ Gather\\n✗ Write/);
-});
-
-test("worker children roll up into their orchestrator's plan card instead of posting their own messages", async (t) => {
-  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
-  const orchestrator = { ...researchChild(), runId: "orch-run", childSessionId: "orch", label: "Orchestrate" };
-  // ooda-harness spawns an orchestrator's workers under its subagent principal, without a Slack route.
-  const worker = (id: string, label: string, route: Partial<ChildRunInfo> = {}): ChildRunInfo => ({
-    ...researchChild(), runId: `${id}-run`, childSessionId: id, parentSessionId: "orch", label,
-    medium: "subagent", accountId: null, channelId: null, threadId: null, ...route,
-  });
-  const [a, b] = [worker("a", "Worker A"), worker("b", "Worker B")];
-  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
-  const posts = () => f.calls.filter(({ method }) => method === "chat.postMessage");
-  await f.start();
-  await publish({ type: "spawned", child: orchestrator });
-  await publish({ type: "spawned", child: a });
-  await publish({ type: "spawned", child: b });
-  let plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.equal(plan.title, "0/2 complete");
-  assert.deepEqual(planRows(plan), [
-    ["orch-run:working", "Working", "pending"], ["a-run", "Worker A", "in_progress"], ["b-run", "Worker B", "in_progress"],
-  ]);
-  // Children that name another route, have no medium, or have no live parent card never surface.
-  const ignored = f.calls.length;
-  await publish({ type: "spawned", child: worker("x", "Other channel", { channelId: "COTHER" }) });
-  await publish({ type: "spawned", child: worker("y", "Other account", { accountId: "elsewhere" }) });
-  await publish({ type: "spawned", child: worker("z", "Suppressed", { medium: null }) });
-  await publish({ type: "spawned", child: worker("o", "Orphan", { parentSessionId: "nobody" }) });
-  await publish({ type: "spawned", child: { ...worker("s", "Slack elsewhere", { medium: "slack", accountId: "default" }), channelId: "COTHER" } });
-  assert.equal(posts().length, 2, "a Slack child in another channel gets its own card, not a row");
-  assert.equal(f.calls.slice(ignored).filter(({ method }) => method.startsWith("chat.")).length, 1);
-  assert.deepEqual(planRows(planIn(posts()[1].args)), [["s-run", "Slack elsewhere", "in_progress"]]);
-
-  await publish({ ...childProgress(a), activityKind: "tool_start", toolName: "web_search", statusText: "query: private" });
-  assert.match(JSON.stringify(planIn(cardWrites(f).at(-1)?.args).tasks[1].details), /Searching the web/);
-  await publish({ ...childProgress(a), activityKind: "milestone", statusText: "[read] Found 3 sources" });
-  assert.match(JSON.stringify(planIn(cardWrites(f).at(-1)?.args).tasks[1].details), /\[read\] Found 3 sources/);
-
-  await publish({ type: "ended", child: { ...a, status: "completed", endedAt: Date.now(), resultText: "A done" } });
-  await publish({ type: "ended", child: { ...b, status: "failed", endedAt: Date.now(), error: "B broke" } });
-  plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.equal(plan.title, "1/2 complete");
-  assert.deepEqual(plan.tasks.slice(1).map(({ status }) => status), ["complete", "error"]);
-  assert.match(JSON.stringify(plan.tasks[1].output), /A done/);
-  assert.match(JSON.stringify(plan.tasks[2].output), /B broke/);
-
-  await publish({ type: "ended", child: { ...orchestrator, status: "completed", endedAt: Date.now(), resultText: "All done" } });
-  await until(() => f.messages.get(f.cardIds.get("orch-run")!)?.includes("All done"));
-  plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.deepEqual(planRows(plan), [
-    ["a-run", "Worker A", "complete"], ["b-run", "Worker B", "error"], ["orch-run:summary", "Orchestrate", "complete"],
-  ]);
-  assert.match(JSON.stringify(plan.tasks[2].output), /All done/);
-  assert.doesNotMatch(JSON.stringify(plan.tasks.slice(0, 2)), /All done/);
-  assert.equal(posts().length, 2, "workers never post their own card");
-  assert.deepEqual([...f.cardIds.keys()], ["orch-run", "s-run"]);
-  assert.doesNotMatch(JSON.stringify(cardWrites(f).map(({ args }) => args)), /web_search|private/);
-
-  // Late events for a rolled-up worker stay suppressed, and a harness worker with no live parent card is ignored.
-  const writes = f.calls.length;
-  await publish({ type: "ended", child: { ...b, status: "failed", endedAt: Date.now(), error: "B broke" } });
-  await publish({ type: "spawned", child: worker("c", "Worker C") });
-  await publish({ type: "ended", child: { ...worker("c", "Worker C"), status: "completed", resultText: "C done" } });
-  assert.equal(f.calls.length, writes);
+    "Research — failed\nFailed · Research — 1/2 complete\n✓ Gather\n✗ Write — Section 2\nTimed out");
+  assert.match(JSON.stringify(cardWrites(f).at(-1)?.args.blocks), /Failed · Research — 1\/2 complete\\n✓ Gather\\n✗ Write/);
 });
 
 test("plan cards without steps accumulate milestones into a sequential timeline", async (t) => {
@@ -3726,13 +3669,13 @@ test("plan cards without steps accumulate milestones into a sequential timeline"
   await publish({ type: "spawned", child });
   await publish({ ...progress, activityKind: "milestone", statusText: "[gather] Reading sources" });
   let plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.equal(plan.title, "0/1 complete");
+  assert.equal(plan.title, "Research — 0/1 complete");
   assert.deepEqual(planRows(plan), [[`${child.runId}:m1`, "[gather] Reading sources", "in_progress"]]);
 
   await publish({ ...progress, statusText: "[draft] Writing summary" });
   await publish({ ...progress, activityKind: "tool_start", toolName: "read", statusText: "read /private/notes" });
   plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.equal(plan.title, "1/2 complete");
+  assert.equal(plan.title, "Research — 1/2 complete");
   assert.deepEqual(planRows(plan), [
     [`${child.runId}:m1`, "[gather] Reading sources", "complete"], [`${child.runId}:m2`, "[draft] Writing summary", "in_progress"],
   ]);
@@ -3742,308 +3685,14 @@ test("plan cards without steps accumulate milestones into a sequential timeline"
   await publish({ type: "ended", child: { ...child, status: "completed", endedAt: Date.now(), resultText: "Summary ready" } });
   await until(() => f.messages.get(f.cardIds.get(child.runId)!)?.includes("Summary ready"));
   plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.equal(plan.title, "2/2 complete");
+  assert.equal(plan.title, "Research — 2/2 complete");
   assert.deepEqual(plan.tasks.map(({ status }) => status), ["complete", "complete"]);
   assert.match(JSON.stringify(plan.tasks[1].output), /Summary ready/);
   assert.ok(cardWrites(f).every(({ args }) => !planIn(args).tasks.some(({ task_id }) => task_id.endsWith(":working"))));
   assert.doesNotMatch(JSON.stringify(cardWrites(f).map(({ args }) => args)), /\/private\/notes/);
 });
 
-test("progress_card renders native plan blocks with normalized statuses and falls back to sections", async (t) => {
-  const f = fixture(t);
-  await f.start();
-  f.emit(event("1.0"));
-  await until(() => f.dispatches.length === 1);
-  const last = () => f.calls.findLast(({ method }) => method === "chat.postMessage" || method === "chat.update")!.args;
-
-  const created = await f.tool("progress_card", { action: "create", title: "Build", steps: [
-    "Compile", { title: "Test", status: "running" }, { label: "Ship", status: "todo", details: "after tests" },
-  ] });
-  const ts = created.details?.ts;
-  assert.equal(typeof ts, "string");
-  let plan = planIn(last());
-  assert.equal(plan.title, "Build (0/3 complete)");
-  assert.deepEqual(planRows(plan), [["step-1", "Compile", "pending"], ["step-2", "Test", "in_progress"], ["step-3", "Ship", "pending"]]);
-  assert.equal(last().text, "Build (0/3 complete)\n○ Compile\n▸ Test\n○ Ship — after tests");
-
-  await f.tool("progress_card", { action: "update", ts, title: "Build", steps: [
-    { id: "c", title: "Compile", status: "Done" }, { title: "Test", status: "failed", output: "2 failures" }, { label: "Ship", status: "blocked" },
-  ] });
-  plan = planIn(last());
-  assert.equal(plan.title, "Build (1/3 complete)");
-  assert.deepEqual(planRows(plan), [["c", "Compile", "complete"], ["step-2", "Test", "error"], ["step-3", "Ship", "error"]]);
-  assert.match(JSON.stringify(plan.tasks[1].output), /2 failures/);
-
-  await f.tool("progress_card", { action: "complete", ts, title: "Progress", steps: ["Compile", "Test", { label: "Ship", status: "queued" }] });
-  plan = planIn(last());
-  assert.equal(plan.title, "2/3 complete");
-  assert.deepEqual(plan.tasks.map(({ status }) => status), ["complete", "complete", "pending"]);
-  await f.tool("progress_card", { action: "complete", ts, steps: ["Compile", "Test", "Ship"] });
-  assert.equal(planIn(last()).title, "3/3 complete");
-  assert.equal(f.messages.get(String(ts)), "3/3 complete\n✓ Compile\n✓ Test\n✓ Ship");
-
-  await f.tool("progress_card", { action: "create", title: "Deploy", text: "Rolling out" });
-  plan = planIn(last());
-  assert.equal(plan.title, "Deploy");
-  assert.deepEqual(planRows(plan), [["progress", "Deploy", "in_progress"]]);
-  assert.equal(last().text, "Deploy — In progress\nRolling out");
-
-  f.controls.slack = async (method, args) => {
-    if ((method === "chat.postMessage" || method === "chat.update") && JSON.stringify(args.blocks).includes('"type":"plan"')) {
-      throw slackPlatformError("invalid_blocks");
-    }
-  };
-  const before = f.calls.length;
-  const fallback = await f.tool("progress_card", { action: "create", title: "Release", steps: [{ title: "Tag", status: "ok" }] });
-  await f.tool("progress_card", { action: "update", ts: fallback.details?.ts, title: "Release", text: "Shipping 1.2", steps: [
-    { title: "Tag", status: "ok" }, { title: "Publish", status: "failed", details: "npm publish", output: "2 failures" }, "Announce",
-  ] });
-  const attempts = f.calls.slice(before).filter(({ method }) => method.startsWith("chat."));
-  assert.deepEqual(attempts.map(({ method, args }) =>
-    [method, (args.blocks as { type: string }[]).some(({ type }) => type === "plan") ? "plan" : "section"]), [
-    ["chat.postMessage", "plan"], ["chat.postMessage", "section"], ["chat.update", "plan"], ["chat.update", "section"],
-  ]);
-  const rendered = "Release (1/3 complete)\nShipping 1.2\n✓ Tag\n✗ Publish — npm publish\n2 failures\n○ Announce";
-  assert.equal(f.messages.get(String(fallback.details?.ts)), rendered);
-  assert.deepEqual((attempts.at(-1)?.args.blocks as { text: { text: string } }[]).map(({ text }) => text.text),
-    ["Release (1/3 complete)", "Shipping 1.2", "✓ Tag\n✗ Publish — npm publish\n2 failures\n○ Announce"]);
-
-  const explicit = f.calls.length;
-  await f.tool("progress_card", { action: "create", style: "section", title: "Plain", steps: [{ label: "One", status: "OK" }] });
-  assert.deepEqual(f.calls.slice(explicit).filter(({ method }) => method.startsWith("chat.")).map(({ args }) =>
-    (args.blocks as { type: string }[]).map(({ type }) => type)), [["section", "section"]]);
-  assert.equal(last().text, "Plain — In progress\n• One — OK");
-  await assert.rejects(Promise.resolve().then(() => f.tool("progress_card", { action: "create", style: "fancy" })), /style must be/);
-});
-
-test("progressCards with native streaming streams safe plan rows on tool events alongside markdown", async (t) => {
-  const f = fixture(t, { progressCards: true, streamBufferSize: 1, streamThrottleMs: 0 });
-  const ts = "1725550001.000001";
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method) => {
-    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts };
-    if (method === "chat.stopStream") return { ok: true, message: { ts } };
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "bash", args: { command: "cat secret.txt" } });
-    await turn.promise;
-    return done(input, "Here is the summary.");
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().length === 1);
-    const opened = writes()[0].args;
-    assert.equal(opened.task_display_mode, "plan");
-    assert.deepEqual(opened.chunks, [
-      { type: "plan_update", title: "0/1 complete" },
-      { type: "task_update", id: "call-1", title: "Running a command", status: "in_progress" },
-    ]);
-    const update = f.dispatches[0].onEvent!;
-    update({ type: "tool_end", toolCallId: "call-1", toolName: "bash", isError: false, durationMs: 1 });
-    await until(() => writes().length === 2);
-    update({ type: "delta", text: "Here is" });
-    await until(() => writes().length === 3);
-    update({ type: "tool_start", toolCallId: "call-2", toolName: "web_search", args: { query: "private" } });
-    update({ type: "tool_end", toolCallId: "call-2", toolName: "web_search", isError: true, durationMs: 1 });
-    await until(() => writes().length >= 4 && JSON.stringify(writes().at(-1)?.args.chunks).includes("Tool step failed"));
-    update({ type: "tool_start", toolCallId: "call-3", toolName: "private_tool", args: {} });
-    await until(() => JSON.stringify(writes().at(-1)?.args.chunks).includes("call-3"));
-    assert.deepEqual(writes()[1].args.chunks, [
-      { type: "plan_update", title: "1/1 complete" },
-      { type: "task_update", id: "call-1", title: "Ran a command", status: "complete" },
-    ]);
-    assert.deepEqual(writes()[2].args.chunks, [{ type: "markdown_text", text: "Here is" }]);
-    assert.deepEqual(writes().at(-1)?.args.chunks, [
-      { type: "plan_update", title: "1/3 complete" },
-      { type: "task_update", id: "call-3", title: "Working with tools", status: "in_progress" },
-    ]);
-  } finally {
-    turn.resolve();
-  }
-  await until(() => f.intents.at(-1)?.status === "committed");
-  const stopped = writes().at(-1)!;
-  assert.equal(stopped.method, "chat.stopStream");
-  assert.deepEqual(stopped.args.chunks, [
-    { type: "plan_update", title: "2/3 complete" },
-    { type: "task_update", id: "call-3", title: "Finished a tool step", status: "complete" },
-  ]);
-  const markdown = writes().flatMap(({ args }) => (args.chunks as { type: string; text?: string }[])
-    .filter(({ type }) => type === "markdown_text").map(({ text }) => text)).join("");
-  assert.equal(markdown, "Here is the summary.");
-  assert.ok(writes().every(({ method }) => method !== "chat.postMessage" && method !== "chat.update"));
-  assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args)), /bash|secret|web_search|private/);
-  assert.deepEqual(f.warnings, []);
-});
-
-test("a silent turn deletes its native plan stream without streaming the sentinel", async (t) => {
-  const f = fixture(t, { progressCards: true, streamBufferSize: 1, streamThrottleMs: 0 });
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method) => {
-    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts: "native-draft" };
-    if (method === "chat.delete") return { ok: true, ts: "native-draft" };
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "delta", text: "NO_RE" });
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "read", args: {} });
-    await turn.promise;
-    return { ...done(input, "NO_REPLY"), noReply: true };
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().length === 1);
-    f.dispatches[0].onEvent?.({ type: "tool_end", toolCallId: "call-1", toolName: "read", isError: false, durationMs: 1 });
-    await until(() => writes().length === 2);
-  } finally {
-    turn.resolve();
-  }
-  await until(() => writes().some(({ method }) => method === "chat.delete"));
-  assert.deepEqual(writes().map(({ method }) => method), ["chat.startStream", "chat.appendStream", "chat.delete"]);
-  assert.equal(writes()[2].args.ts, "native-draft");
-  assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args.chunks)), /markdown_text|NO_RE/);
-});
-
-test("a rejected native plan stream keeps live progress on the legacy edited message", async (t) => {
-  const f = fixture(t, { progressCards: true, streamThrottleMs: 0 });
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method) => {
-    if (method === "chat.startStream") throw slackPlatformError("invalid_arguments");
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "lookup", args: {} });
-    await turn.promise;
-    return done(input, "Done.");
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().some(({ method }) => method === "chat.postMessage"));
-    assert.equal(f.calls.findLast(({ method }) => method === "chat.postMessage")?.args.text, "Running: Working with tools");
-  } finally {
-    turn.resolve();
-  }
-  await until(() => [...f.messages.values()].includes("Done."));
-  assert.deepEqual(writes().map(({ method }) => method), ["chat.startStream", "chat.postMessage", "chat.update"]);
-  assert.equal(f.messages.size, 1);
-  const [streamStart, streamEnd, legacyStart] = f.intents;
-  assert.deepEqual([streamStart.status, streamEnd.status, streamEnd.platformReceipt?.error], ["in_flight", "failed", "invalid_arguments"]);
-  assert.equal(streamEnd.operationId, streamStart.operationId);
-  assert.notEqual(legacyStart.operationId, streamStart.operationId);
-  assert.equal(f.intents.findLast(({ operationId }) => operationId === legacyStart.operationId)?.status, "committed");
-});
-
-test("an aborted turn ends unfinished native plan rows as errors instead of complete", async (t) => {
-  const f = fixture(t, { progressCards: true, streamBufferSize: 1 });
-  const ts = "1725550001.000001";
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method) => {
-    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts };
-    if (method === "chat.stopStream") return { ok: true, message: { ts } };
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "bash", args: {} });
-    await turn.promise;
-    return { ...done(input), aborted: true };
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().length === 1);
-  } finally {
-    turn.resolve();
-  }
-  await until(() => f.intents.at(-1)?.status === "committed");
-  const stopped = writes().at(-1)!;
-  assert.equal(stopped.method, "chat.stopStream");
-  assert.deepEqual(writes().at(-2)?.args.chunks, [{ type: "markdown_text", text: "Turn cancelled." }]);
-  assert.deepEqual(stopped.args.chunks, [
-    { type: "plan_update", title: "0/1 complete" },
-    { type: "task_update", id: "call-1", title: "Tool step failed", status: "error" },
-  ]);
-  assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args)), /1\/1 complete|bash/);
-});
-
-test("a rejected native plan stream never publishes a silent sentinel or raw tool names", async (t) => {
-  const f = fixture(t, { progressCards: true, streamThrottleMs: 0 });
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method) => {
-    if (method === "chat.startStream") throw slackPlatformError("invalid_arguments");
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "delta", text: "NO_RE" });
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "private_vault_lookup", args: { key: "secret" } });
-    await turn.promise;
-    input.onEvent?.({ type: "delta", text: "PLY" });
-    input.onEvent?.({ type: "tool_end", toolCallId: "call-1", toolName: "private_vault_lookup", isError: false, durationMs: 1 });
-    return done(input, "NO_REPLY");
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().some(({ method }) => method === "chat.postMessage"));
-    assert.equal(f.calls.findLast(({ method }) => method === "chat.postMessage")?.args.text, "Running: Working with tools");
-  } finally {
-    turn.resolve();
-  }
-  await until(() => writes().at(-1)?.method === "chat.delete");
-  assert.equal(f.messages.size, 0);
-  assert.equal(writes().filter(({ method }) => method === "chat.postMessage").length, 1);
-  assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args)), /NO_RE|private|vault|secret/);
-});
-
-test("an orchestrator that ends before a worker marks that worker stopped and keeps its own result off worker rows", async (t) => {
-  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
-  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
-  const worker = (parent: string, id: string, label: string): ChildRunInfo => ({
-    ...researchChild(), runId: `${id}-run`, childSessionId: id, parentSessionId: parent, label,
-    medium: "subagent", accountId: null, channelId: null, threadId: null,
-  });
-  await f.start();
-  for (const withSteps of [false, true]) {
-    const runId = withSteps ? "steps-run" : "orch-run";
-    const orchestrator = { ...researchChild(), runId, childSessionId: runId, label: "Orchestrate" };
-    const [done, running] = [worker(runId, `${runId}-a`, "Worker A"), worker(runId, `${runId}-b`, "Worker B")];
-    await publish({ type: "spawned", child: orchestrator });
-    if (withSteps) await publish(planProgressEvent(orchestrator, { steps: [{ id: "plan", title: "Plan", status: "in_progress" }] }));
-    await publish({ type: "spawned", child: done });
-    await publish({ type: "spawned", child: running });
-    await publish({ type: "ended", child: { ...done, status: "completed", endedAt: Date.now(), resultText: "A done" } });
-    await publish({ type: "ended", child: { ...orchestrator, status: "completed", endedAt: Date.now(), resultText: "All done" } });
-    await until(() => f.messages.get(f.cardIds.get(runId)!)?.includes("All done"));
-    const plan = planIn(cardWrites(f).at(-1)?.args);
-    const rows = planRows(plan);
-    const doneRow = plan.tasks.find(({ task_id }) => task_id === done.runId)!;
-    const runningRow = plan.tasks.find(({ task_id }) => task_id === running.runId)!;
-    assert.equal(runningRow.status, "error", "a worker still running when the orchestrator ends did not complete");
-    assert.match(JSON.stringify(runningRow.details), /Stopped/);
-    assert.equal(doneRow.status, "complete");
-    assert.match(JSON.stringify(doneRow.output), /A done/);
-    assert.doesNotMatch(JSON.stringify([doneRow, runningRow]), /All done/, "the orchestrator's result never lands on a worker row");
-    if (withSteps) {
-      assert.deepEqual(rows, [[`${runId}:plan`, "Plan", "complete"], [done.runId, "Worker A", "complete"], [running.runId, "Worker B", "error"]]);
-      assert.match(JSON.stringify(plan.tasks[0].output), /All done/);
-      assert.equal(plan.title, "2/3 complete");
-    } else {
-      assert.deepEqual(rows.at(-1), [`${runId}:summary`, "Orchestrate", "complete"]);
-      assert.match(JSON.stringify(plan.tasks.at(-1)?.output), /All done/);
-      assert.equal(plan.title, "2/3 complete");
-    }
-    // The stopped worker's own end arrives later and stays off Slack.
-    const writes = f.calls.length;
-    await publish({ type: "ended", child: { ...running, status: "completed", endedAt: Date.now(), resultText: "B late" } });
-    await publish({ type: "ended", child: { ...running, status: "completed", endedAt: Date.now(), resultText: "B late" } });
-    assert.equal(f.calls.length, writes);
-  }
-  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 2);
-});
-
-test("plan blocks never repeat a task_id, and long plan titles keep their progress count within the title limit", async (t) => {
+test("plan blocks never repeat a task_id, and long plan titles keep their label within the title limit", async (t) => {
   const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0, taskCardTitleMaxChars: 30 });
   const child = researchChild();
   const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
@@ -4059,124 +3708,8 @@ test("plan blocks never repeat a task_id, and long plan titles keep their progre
   await publish({ type: "ended", child: { ...child, status: "killed", endedAt: Date.now() } });
   await until(() => f.messages.get(f.cardIds.get(child.runId)!)?.includes("cancelled"));
   plan = planIn(cardWrites(f).at(-1)?.args);
-  assert.ok(plan.title.length <= 30 && plan.title.startsWith("Cancelled · ") && plan.title.endsWith("1/3 complete"), plan.title);
+  assert.equal(plan.title, "Cancelled · A very long repor…", "the count gives way before the label does");
   assert.equal(new Set(plan.tasks.map(({ task_id }) => task_id)).size, plan.tasks.length);
-
-  f.emit(event("1.0"));
-  await until(() => f.dispatches.length === 1);
-  await f.tool("progress_card", { action: "create", title: "Quarterly release checklist for the team", steps: [
-    { id: "x", title: "Build" }, { id: "x", title: "Test" }, { id: "x:2", title: "Ship" },
-  ] });
-  plan = planIn(f.calls.findLast(({ method }) => method === "chat.postMessage")?.args);
-  assert.deepEqual(plan.tasks.map(({ task_id }) => task_id), ["x", "x:2", "x:2:2"]);
-  assert.equal(plan.title, "Quarterly rele… (0/3 complete)");
-  assert.equal(plan.title.length, 30);
-});
-
-test("a tool-only turn whose stopStream fails keeps its native plan message instead of deleting it", async (t) => {
-  const f = fixture(t, { progressCards: true, streamThrottleMs: 0 });
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method) => {
-    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts: "plan-reply" };
-    if (method === "chat.stopStream") throw slackPlatformError("internal_error");
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "bash", args: {} });
-    input.onEvent?.({ type: "tool_end", toolCallId: "call-1", toolName: "bash", isError: false, durationMs: 1 });
-    await turn.promise;
-    return done(input, "");
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().length === 1);
-  } finally {
-    turn.resolve();
-  }
-  await until(() => f.intents.at(-1)?.status === "unknown");
-  assert.deepEqual(writes().map(({ method }) => method), ["chat.startStream", "chat.stopStream"]);
-  assert.equal(f.intents.at(-1)?.platformReceipt?.messageId, "plan-reply");
-  assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args)), /bash/);
-});
-
-test("plan-only native appends coalesce tool bursts within streamThrottleMs, while text flushes at once", async (t) => {
-  const f = fixture(t, { progressCards: true, streamBufferSize: 1, streamThrottleMs: 400 });
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method) => {
-    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts: "plan-reply" };
-    if (method === "chat.stopStream") return { ok: true, ts: "plan-reply" };
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "read", args: {} });
-    await turn.promise;
-    return done(input, "Hi there");
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().length === 1);
-    const update = f.dispatches[0].onEvent!;
-    const burstAt = Date.now();
-    update({ type: "tool_end", toolCallId: "call-1", toolName: "read", isError: false, durationMs: 1 });
-    update({ type: "tool_start", toolCallId: "call-2", toolName: "read", args: {} });
-    update({ type: "tool_end", toolCallId: "call-2", toolName: "read", isError: false, durationMs: 1 });
-    update({ type: "tool_start", toolCallId: "call-3", toolName: "edit", args: {} });
-    await delay(150);
-    assert.equal(writes().length, 1, "a tool burst waits out the plan throttle");
-    await until(() => writes().length === 2);
-    assert.ok(writes()[1].at - burstAt >= 300, "the burst flushed before the throttle window");
-    assert.deepEqual(writes()[1].args.chunks, [
-      { type: "plan_update", title: "2/3 complete" },
-      { type: "task_update", id: "call-1", title: "Read a file", status: "complete" },
-      { type: "task_update", id: "call-2", title: "Read a file", status: "complete" },
-      { type: "task_update", id: "call-3", title: "Editing a file", status: "in_progress" },
-    ]);
-    const textAt = Date.now();
-    update({ type: "tool_end", toolCallId: "call-3", toolName: "edit", isError: false, durationMs: 1 });
-    update({ type: "delta", text: "Hi" });
-    await until(() => writes().length === 3);
-    assert.ok(writes()[2].at - textAt < 300, "text must not wait behind the plan throttle");
-    assert.deepEqual(writes()[2].args.chunks, [
-      { type: "markdown_text", text: "Hi" },
-      { type: "plan_update", title: "3/3 complete" },
-      { type: "task_update", id: "call-3", title: "Edited a file", status: "complete" },
-    ]);
-  } finally {
-    turn.resolve();
-  }
-  await until(() => writes().at(-1)?.method === "chat.stopStream");
-});
-
-test("a broken native plan stream falls back to an edit with safe labels, never raw tool names", async (t) => {
-  const f = fixture(t, { progressCards: true, streamBufferSize: 1, streamThrottleMs: 0 });
-  const turn = gate();
-  const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  f.controls.slack = async (method, args) => {
-    if (method === "chat.startStream" || method === "chat.stopStream") return { ok: true, ts: "plan-reply" };
-    if (method === "chat.appendStream") throw slackPlatformError("internal_error");
-    if (method === "chat.update") return { ok: true, ts: args.ts };
-  };
-  f.controls.dispatch = async (input) => {
-    input.onEvent?.({ type: "tool_start", toolCallId: "call-1", toolName: "bash", args: { command: "secret" } });
-    await turn.promise;
-    return done(input, "");
-  };
-  await f.start();
-  try {
-    await f.emit();
-    await until(() => writes().length === 1);
-    f.dispatches[0].onEvent?.({ type: "tool_end", toolCallId: "call-1", toolName: "bash", isError: false, durationMs: 1 });
-    await until(() => writes().length === 2);
-  } finally {
-    turn.resolve();
-  }
-  await until(() => writes().some(({ method }) => method === "chat.update"));
-  assert.deepEqual(writes().map(({ method }) => method), ["chat.startStream", "chat.appendStream", "chat.stopStream", "chat.update"]);
-  assert.equal(writes()[3].args.ts, "plan-reply");
-  assert.equal(writes()[3].args.text, "Completed: Ran a command ×1");
-  assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args)), /bash|secret/);
 });
 
 test("terminal plan cards settle pending steps to error and hydrate persisted telemetry after restart", async (t) => {
@@ -4262,62 +3795,213 @@ test("terminal plan cards settle pending steps to error and hydrate persisted te
   assert.match(JSON.stringify(recoveredPlan.tasks[2].details), /Interrupted/);
 });
 
-test("progressCards suppresses delegation bookkeeping tools and labels OODA tools without leaking names", async (t) => {
+test("Dec 25 replay: one titled orchestrator card, and no cards or rows for its workers or cron reviewers", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const end = (child: TestChild, resultText: string) =>
+    publish({ type: "ended", child: { ...child, status: "completed", endedAt: Date.now(), resultText } });
+  const orchestrator: TestChild = { ...researchChild(), runId: "orch-run", childSessionId: "orch", label: "Actuator V1" };
+  const workers = Array.from({ length: 10 }, (_, i): TestChild => ({
+    ...researchChild(), runId: `worker-${i}`, childSessionId: `worker-${i}`, parentSessionId: "orch", label: `Worker ${i}`, surface: "none",
+    // Harness workers normally have no Slack route; some share the orchestrator's thread.
+    ...(i % 2 && { medium: "subagent", accountId: null, channelId: null, threadId: null }),
+  }));
+  const reviewers = Array.from({ length: 3 }, (_, i): TestChild => ({
+    ...researchChild(), runId: `review-${i}`, childSessionId: `review-${i}`, parentSessionId: "cron", label: `Reviewer ${i}`, surface: "none",
+  }));
+  await f.start();
+  await publish({ type: "spawned", child: orchestrator });
+  for (const child of [...workers, ...reviewers.slice(1)]) await publish({ type: "spawned", child });
+  await publish(planProgressEvent(orchestrator, { steps: [
+    { id: "a", title: "Compare topologies", status: "complete" }, { id: "b", title: "Price the BOM", status: "in_progress" },
+  ] }));
+  for (const child of workers) {
+    await publish({ ...childProgress(child), activityKind: "milestone", statusText: "[work] Private worker note" });
+    await end(child, "Worker result");
+  }
+  // The first reviewer is only ever seen as an `ended` event.
+  for (const child of reviewers) await end(child, "Review result");
+  await end(orchestrator, "Study complete");
+  await until(() => f.messages.get(f.cardIds.get("orch-run")!)?.includes("Study complete"));
+
+  assert.equal(f.calls.filter(({ method }) => method === "chat.postMessage").length, 1);
+  assert.deepEqual([...f.cardIds.keys()], ["orch-run"]);
+  assert.deepEqual(cardWrites(f).map(({ args }) => planIn(args).title), [
+    "Actuator V1 — 0/1 complete", "Actuator V1 — 1/2 complete", "Actuator V1 — 2/2 complete",
+  ]);
+  assert.doesNotMatch(JSON.stringify(cardWrites(f).map(({ args }) => args)), /Worker|Reviewer|Review result|worker note/);
+});
+
+test("a terminal event never creates a card, even for an eligible orchestrator", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  await f.start();
+  await Promise.all([...f.childListeners].map((listener) =>
+    listener({ type: "ended", child: { ...researchChild(), status: "completed", endedAt: Date.now(), resultText: "Late" } })));
+  await delay(10);
+  assert.deepEqual(cardWrites(f), []);
+});
+
+test("a terminal event settles a card Slack already has, even when the host now marks it `none`", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const ts = "1725550099.000100";
+  f.messages.set(ts, "stale card");
+  await f.start();
+  await Promise.all([...f.childListeners].map((listener) => listener({ type: "ended", child: {
+    ...researchChild(), surface: "none", cardMessageId: ts, status: "completed", endedAt: Date.now(), resultText: "Settled",
+  } as TestChild })));
+  await until(() => f.messages.get(ts)?.includes("Settled"));
+  assert.deepEqual(cardWrites(f).map(({ method, args }) => [method, args.ts]), [["chat.update", ts]]);
+});
+
+test("without `surface`, only a proven interactive depth-1 orchestrator gets a card, and only when it spawns", async (t) => {
+  const f = fixture(t, { subagentCards: true });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const telemetry = { isOrchestrator: true, depth: 1 };
+  const legacy = (runId: string, overrides: Partial<TestChild> = {}): TestChild =>
+    ({ ...researchChild(), surface: undefined, telemetry, runId, ...overrides });
+  f.parentSessions.set("parent", { lane: "user", sessionKey: "slack:channel:C123:thread:1.0" });
+  f.parentSessions.set("cron", { lane: "cron", sessionKey: "cron:job" });
+  f.parentSessions.set("heartbeat", { lane: "heartbeat", sessionKey: "heartbeat:main" });
+  f.parentSessions.set("steward", { lane: "user", sessionKey: "objective-steward:run" });
+  f.parentSessions.set("api", { lane: "api", sessionKey: "api:request" });
+  await f.start();
+  for (const child of [
+    legacy("no-telemetry", { telemetry: undefined }),
+    legacy("worker", { telemetry: { isOrchestrator: false, depth: 1 } }),
+    legacy("nested", { telemetry: { isOrchestrator: true, depth: 2 } }),
+    legacy("other-medium", { medium: "subagent" }),
+    legacy("cron-parent", { parentSessionId: "cron" }),
+    legacy("heartbeat-parent", { parentSessionId: "heartbeat" }),
+    legacy("steward-parent", { parentSessionId: "steward" }),
+    legacy("api-parent", { parentSessionId: "api" }),
+    legacy("reviewer", { telemetry: { ...telemetry, profile: "reviewer" } }),
+    legacy("unknown-parent", { parentSessionId: "gone" }),
+    legacy("cron-lane", { telemetry: { ...telemetry, spawnerLane: "cron" } }),
+    legacy("cron-origin", { telemetry: { ...telemetry, originPrincipal: { medium: "cron", chatType: "internal" } } }),
+    legacy("steward-route", { telemetry: { ...telemetry, stewardRouteProfile: "orchestrator" } }),
+  ]) {
+    await publish({ type: "spawned", child });
+    await publish({ type: "ended", child: { ...child, status: "completed", endedAt: Date.now(), resultText: "Done" } });
+  }
+  await publish({ type: "ended", child: { ...legacy("terminal-only"), status: "completed", endedAt: Date.now(), resultText: "Done" } });
+  await delay(10);
+  assert.deepEqual(cardWrites(f), []);
+
+  await publish({ type: "spawned", child: legacy("interactive", { label: "Actuator V1" }) });
+  assert.deepEqual(cardWrites(f).map(({ args }) => planIn(args).title), ["Actuator V1 — 0/1 complete"]);
+});
+
+test("plan titles fall back from planTitle to the label to a generic name", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  const titles = () => cardWrites(f).map(({ args }) => planIn(args).title);
+  await f.start();
+  await publish({ type: "spawned", child: { ...researchChild(), runId: "blank", label: "  " } });
+  const child = researchChild();
+  await publish({ type: "spawned", child });
+  await publish(planProgressEvent(child, { planTitle: "Integrated drive" }));
+  await publish(planProgressEvent(child, { planTitle: " " }));
+  assert.deepEqual(titles(), [
+    "Background task — 0/1 complete", "Research — 0/1 complete", "Integrated drive — 0/1 complete", "Research — 0/1 complete",
+  ]);
+});
+
+test("a tool-using Mouth reply streams only prose, and legacy progressCards config still loads", async (t) => {
+  for (const progressCards of [true, false, undefined]) {
+    assert.doesNotThrow(() => normalizeSlackConfig({ ...config, progressCards }, stateDir));
+  }
   const f = fixture(t, { progressCards: true, streamBufferSize: 1, streamThrottleMs: 0 });
+  const ts = "1725550001.000001";
+  const turn = gate();
   const writes = () => f.calls.filter(({ method }) => method.startsWith("chat."));
-  const turn1 = gate();
-  const turn2 = gate();
-  let turnNum = 0;
   f.controls.slack = async (method) => {
-    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts: `stream-${turnNum}` };
-    if (method === "chat.stopStream") return { ok: true, message: { ts: `stream-${turnNum}` } };
+    if (method === "chat.startStream" || method === "chat.appendStream") return { ok: true, ts };
+    if (method === "chat.stopStream") return { ok: true, message: { ts } };
   };
   f.controls.dispatch = async (input) => {
-    turnNum++;
-    if (turnNum === 1) {
-      for (const name of ["spawn_orchestrator", "orchestrator_status", "subagents", "report_progress"]) {
-        input.onEvent?.({ type: "tool_start", toolCallId: `quiet-${name}`, toolName: name, args: {} });
-        input.onEvent?.({ type: "tool_end", toolCallId: `quiet-${name}`, toolName: name, isError: false, durationMs: 1 });
-      }
-      input.onEvent?.({ type: "delta", text: "Checking now." });
-      await turn1.promise;
-      return done(input, "Checking now.");
+    for (const [index, toolName] of ["bash", "read_file", "web_search", "private_tool"].entries()) {
+      input.onEvent?.({ type: "tool_start", toolCallId: `call-${index}`, toolName, args: { secret: true } });
+      input.onEvent?.({ type: "tool_end", toolCallId: `call-${index}`, toolName, isError: index === 3, durationMs: 1 });
     }
-    for (const [id, name] of [
-      ["c1", "read_file"], ["c2", "process"], ["c3", "codemode"], ["c4", "browser_exec"], ["c5", "macos_exec"],
-    ] as const) {
-      input.onEvent?.({ type: "tool_start", toolCallId: id, toolName: name, args: {} });
-      input.onEvent?.({ type: "tool_end", toolCallId: id, toolName: name, isError: false, durationMs: 1 });
-    }
-    await turn2.promise;
-    return done(input, "Verified.");
+    await turn.promise;
+    return done(input, "Here is the summary.");
   };
   await f.start();
-
-  // Turn 1: pure delegation/status tools produce zero plan_update/task_update chunks.
   try {
-    await f.emit(event("1725550000.000001", { type: "app_mention", text: "<@B123> check" }));
-    await until(() => writes().some(({ method }) => method === "chat.startStream"));
+    await f.emit();
+    await until(() => f.dispatches.length === 1);
+    await delay(20);
+    assert.deepEqual(writes(), [], "tool calls alone never open a message");
+    f.dispatches[0].onEvent!({ type: "delta", text: "Here is" });
+    await until(() => writes().length === 1);
+    f.dispatches[0].onEvent!({ type: "tool_start", toolCallId: "late", toolName: "bash", args: {} });
+    f.dispatches[0].onEvent!({ type: "delta", text: " the" });
+    await until(() => writes().length === 2);
   } finally {
-    turn1.resolve();
+    turn.resolve();
   }
-  await until(() => writes().some(({ method }) => method === "chat.stopStream"));
-  const turn1Chunks = writes().flatMap(({ args }) => (args.chunks as Array<{ type: string }> | undefined) ?? []);
-  assert.ok(!turn1Chunks.some(({ type }) => type === "plan_update" || type === "task_update"));
+  await until(() => f.intents.at(-1)?.status === "committed");
+  assert.deepEqual(writes().map(({ method }) => method).filter((method, i, all) => method !== all[i - 1]),
+    ["chat.startStream", "chat.appendStream", "chat.stopStream"]);
+  const chunks = writes().flatMap(({ args }) => (args.chunks ?? []) as { type: string; text?: string }[]);
+  assert.deepEqual([...new Set(chunks.map(({ type }) => type))], ["markdown_text"]);
+  assert.equal(chunks.map(({ text }) => text).join(""), "Here is the summary.");
+  assert.doesNotMatch(JSON.stringify(writes().map(({ args }) => args)), /plan|complete"|bash|private/);
+  assert.equal(f.intents.at(-1)?.platformReceipt?.hasText, true);
+  assert.deepEqual(f.warnings, ["Slack progressCards is deprecated and has no effect; remove it from the config"]);
+});
 
-  // Turn 2: real OODA tools emit human-readable safe labels without leaking raw tool names.
-  const beforeTurn2 = writes().length;
-  try {
-    await f.emit(event("1725550000.000002", { type: "app_mention", text: "<@B123> verify" }));
-    await until(() => writes().slice(beforeTurn2).some(({ method }) => method === "chat.startStream"));
-  } finally {
-    turn2.resolve();
+test("upload and send receipts record their text, file name and Slack file IDs", async (t) => {
+  const dir = await mkdtemp(`${stateDir}slack-fixture-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = `${dir}/study.zip`;
+  await writeFile(path, "zip");
+  const f = fixture(t);
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const receipt = () => f.intents.at(-1);
+  await f.tool("message", { action: "upload-file", path });
+  assert.deepEqual(f.intents.at(-2)?.platformReceipt, { action: "upload", messageId: undefined, hasText: false, fileName: "study.zip" });
+  assert.equal(receipt()?.status, "committed");
+  assert.deepEqual(receipt()?.platformReceipt,
+    { action: "upload", messageId: undefined, hasText: false, fileName: "study.zip", fileIds: ["NEWFILE"] });
+  await f.tool("message", { action: "upload-file", path, name: "final.zip", text: "Final design" });
+  assert.deepEqual(receipt()?.platformReceipt,
+    { action: "upload", messageId: undefined, hasText: true, fileName: "final.zip", fileIds: ["NEWFILE"] });
+  await f.tool("message", { action: "send", text: "Starting now" });
+  assert.equal(receipt()?.platformReceipt?.action, "post");
+  assert.equal(receipt()?.platformReceipt?.hasText, true);
+});
+
+test("subagent writes into their originating thread return a soft hint; other targets, cron and Mouth do not", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const path = fileURLToPath(import.meta.url);
+  const { principal } = f.dispatches[0];
+  // ooda-harness runs subagents under their parent's route with `medium: "subagent"`, so they must name the channel.
+  const harnessSubagent = { lane: "subagent", principal: { ...principal, medium: "subagent" } } as const;
+  const hint = async (params: Record<string, unknown>, ctx: Partial<ToolCallContext>) => {
+    const result = await f.tool("message", { text: "Update", ...params }, undefined, ctx);
+    assert.equal(result.content.length, 1);
+    const [content] = result.content;
+    assert.ok(content.type === "text");
+    assert.equal(JSON.parse(content.text).hint, result.details?.hint, "the model sees the hint in one valid JSON result");
+    return result.details?.hint;
+  };
+  const expected = "Posted to the user's thread. Return your report and remaining artifacts to your parent instead of summarizing here.";
+  for (const action of [{ action: "send" }, { action: "upload-file", path }]) {
+    for (const lane of ["subagent", "cron"] as const) {
+      assert.equal(await hint(action, { lane }), lane === "subagent" ? expected : undefined, `${action.action} from ${lane}`);
+      assert.equal(await hint({ ...action, channel: "COTHER" }, { lane }), undefined);
+      assert.equal(await hint({ ...action, threadId: "9.0" }, { lane }), undefined);
+    }
+    assert.equal(await hint({ ...action, channel: "C123", threadId: "1.0" }, harnessSubagent), expected);
+    assert.equal(await hint({ ...action, channel: "COTHER", threadId: "1.0" }, harnessSubagent), undefined);
+    assert.equal(await hint(action, { lane: "user" }), undefined);
   }
-  await until(() => writes().slice(beforeTurn2).some(({ method }) => method === "chat.stopStream"));
-  const turn2Writes = writes().slice(beforeTurn2);
-  const taskTitles = turn2Writes.flatMap(({ args }) => (args.chunks as Array<{ type: string; title?: string }> | undefined) ?? [])
-    .filter(({ type }) => type === "task_update")
-    .map(({ title }) => title);
-  assert.deepEqual(taskTitles, ["Read a file", "Ran a command", "Ran a script", "Used the browser", "Used macOS"]);
-  assert.doesNotMatch(JSON.stringify(turn2Writes.map(({ args }) => args)), /read_file|codemode|browser_exec|macos_exec/);
+  const targets = f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.channel, args.thread_ts]);
+  assert.deepEqual(targets.slice(0, 3), [["C123", "1.0"], ["COTHER", undefined], ["C123", "9.0"]], "the hint never changes delivery");
 });

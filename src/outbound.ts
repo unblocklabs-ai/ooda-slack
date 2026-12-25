@@ -99,6 +99,16 @@ export interface DeliverySource {
 
 type SlackWriteAction = "post" | "update" | "delete" | "upload";
 
+/** What a write carried, stored with its receipt so readers can tell a bare file from one that came with text. */
+export type SlackReceiptDetails = { hasText?: boolean; fileName?: string; fileIds?: string[] };
+
+/** File IDs from a `files.uploadV2` response, which nests one completion (with its own `files`) per upload job. */
+function uploadedFileIds(value: unknown): string[] {
+  if (!value || typeof value !== "object") return [];
+  const nested = "files" in value && Array.isArray(value.files) ? value.files.flatMap(uploadedFileIds) : [];
+  return "id" in value && typeof value.id === "string" ? [value.id, ...nested] : nested;
+}
+
 export function recordSlackReceipt(host: OodaHostContext, intent: SlackOutboundIntent): void {
   try {
     host.recordOutboundIntent(intent);
@@ -108,13 +118,15 @@ export function recordSlackReceipt(host: OodaHostContext, intent: SlackOutboundI
   }
 }
 
-export function beginSlackWrite(host: OodaHostContext, source: DeliverySource, target: MediumDeliveryTarget, action: SlackWriteAction, messageId?: string) {
+export function beginSlackWrite(host: OodaHostContext, source: DeliverySource, target: MediumDeliveryTarget, action: SlackWriteAction,
+  messageId?: string, details?: SlackReceiptDetails) {
   const intent = { sessionId: source.sessionId, operationId: source.operationId ?? randomUUID(), medium: "slack", target };
-  const started: SlackOutboundIntent = { ...intent, runId: source.runId, status: "in_flight", platformReceipt: { action, messageId } };
+  const started: SlackOutboundIntent = { ...intent, runId: source.runId, status: "in_flight", platformReceipt: { action, messageId, ...details } };
   host.recordOutboundIntent(started);
   source.rememberIntent?.(started);
-  return (status: "committed" | "failed" | "unknown", ts = messageId, error?: string) => {
-    const receipt = { ...intent, runId: source.runId, status, platformReceipt: { action, messageId: ts, ...(error ? { error } : {}) } };
+  return (status: "committed" | "failed" | "unknown", ts = messageId, error?: string, fileIds?: string[]) => {
+    const platformReceipt = { action, messageId: ts, ...details, ...(fileIds && { fileIds }), ...(error ? { error } : {}) };
+    const receipt = { ...intent, runId: source.runId, status, platformReceipt };
     source.rememberIntent?.(receipt);
     recordSlackReceipt(host, receipt);
   };
@@ -204,7 +216,7 @@ export async function postSlack(host: OodaHostContext, { postWeb, cfg, signal, o
   text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = cfg.rateLimitMaxWaitMs, requestSignal?: AbortSignal) {
   const response = await writeSlack(host, source, target, "post", () => withSlackRateLimit(() => postWeb.chat.postMessage({
     channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
-  }), maxWaitMs, cfg.rateLimitMaxAttempts, signal, requestSignal));
+  }), maxWaitMs, cfg.rateLimitMaxAttempts, signal, requestSignal), undefined, undefined, { hasText: Boolean(text.trim()) });
   const threadTs = target.threadId ?? response.ts;
   if (threadTs) onPosted?.(target.channelId, threadTs);
   return response;
@@ -218,8 +230,9 @@ export async function writeSlack<T extends WebAPICallResult>(
   call: () => Promise<T>,
   messageId?: string,
   signal?: AbortSignal,
+  details?: SlackReceiptDetails,
 ): Promise<T> {
-  const record = source && beginSlackWrite(host, source, target, action, messageId);
+  const record = source && beginSlackWrite(host, source, target, action, messageId, details);
   let response: T;
   try {
     response = await raceAbort(call(), signal);
@@ -240,6 +253,6 @@ export async function writeSlack<T extends WebAPICallResult>(
     record?.("unknown");
     throw new SlackPostUncertainError(new Error("Slack postMessage did not return a message timestamp"));
   }
-  record?.("committed", ts);
+  record?.("committed", ts, undefined, action === "upload" ? [...new Set(uploadedFileIds(response))] : undefined);
   return response;
 }

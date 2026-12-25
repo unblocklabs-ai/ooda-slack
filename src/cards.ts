@@ -11,7 +11,6 @@ type TerminalEdit = {
 };
 type CardState = { kind: "open" } | TerminalEdit | { kind: "closed" };
 
-/** Live activity shown for a card's own child or a worker rolled up into it. */
 interface Activity {
   milestone?: string;
   operation?: string;
@@ -22,11 +21,6 @@ interface PlanStep {
   title: string;
   status: TaskStatus;
   details?: string;
-}
-
-/** A worker child rendered as one row of an active orchestrator's plan instead of its own message. */
-interface WorkerRow extends Activity {
-  child: ChildRunInfo;
 }
 
 /** Plan state that a cancelled (never rendered) update must not leak into a later render. */
@@ -52,8 +46,20 @@ interface ChildCard extends Activity, PlanSnapshot {
   inFlight?: Promise<void>;
   fallbackSections?: boolean;
   rendered?: PlanSnapshot;
-  workers: Map<string, WorkerRow>;
 }
+
+/** Fields newer harnesses send that SDK 0.0.44 does not declare. `surface` is absent before ooda-core computes it. */
+type ChildDetails = ChildRunInfo & {
+  surface?: "card" | "none";
+  telemetry?: {
+    steps?: unknown; planTitle?: unknown;
+    isOrchestrator?: boolean; depth?: number; profile?: string | null;
+    spawnerLane?: string; stewardRouteProfile?: string; originPrincipal?: { medium?: string };
+  };
+};
+
+const BACKGROUND_SOURCES: ReadonlySet<string | undefined> = new Set(["cron", "heartbeat"]);
+const BACKGROUND_SESSION_KEY = /^(?:cron|heartbeat|steward|objective-steward|system):/;
 
 type ProgressEvent = Extract<ChildLifecycleEvent, { type: "progress" }>;
 
@@ -74,6 +80,10 @@ function cardKey(accountId: string, runId: string): string {
   return JSON.stringify([accountId, runId]);
 }
 
+function childLabel(child: ChildRunInfo): string {
+  return child.label?.trim() || "Background task";
+}
+
 function activityDetails(child: ChildRunInfo, ended: boolean, bodyLimit: number, { milestone, operation }: Activity): string {
   const elapsed = elapsedTime(child.startedAt, child.endedAt ?? Date.now());
   const activity = `${ended ? "Finished" : operation ?? "Working"} (${elapsed})`;
@@ -89,12 +99,12 @@ function outcomeText(child: ChildRunInfo, cfg: SlackConfig): string {
 }
 
 function cardHeading(child: ChildRunInfo, cfg: SlackConfig): string {
-  const title = boundedText(child.label || "Background task", cfg.taskCardTitleMaxChars);
+  const title = boundedText(childLabel(child), cfg.taskCardTitleMaxChars);
   return `${title} — ${child.status === "killed" ? "cancelled" : child.status}`;
 }
 
 function formatCardContent(child: ChildRunInfo, cfg: SlackConfig, ended: boolean, activity: Activity) {
-  const title = boundedText(child.label || "Background task", cfg.taskCardTitleMaxChars);
+  const title = boundedText(childLabel(child), cfg.taskCardTitleMaxChars);
   const details = activityDetails(child, ended, cfg.taskCardBodyMaxChars, activity);
   const output = ended ? outcomeText(child, cfg) : "";
   const lines = [cardHeading(child, cfg), details, output].filter(Boolean);
@@ -110,31 +120,15 @@ function terminalLabel(status: ChildRunInfo["status"]): string {
   }
 }
 
-function workerTask(worker: WorkerRow, cfg: SlackConfig): PlanTask {
-  const { child } = worker;
-  const ended = child.status !== "running";
-  const output = ended ? outcomeText(child, cfg) : "";
-  return {
-    id: child.runId,
-    title: boundedText(child.label || "Background task", cfg.taskCardTitleMaxChars),
-    status: !ended ? "in_progress" : child.status === "completed" ? "complete" : "error",
-    details: activityDetails(child, ended, cfg.taskCardBodyMaxChars, worker),
-    ...(output && { output }),
-  };
-}
-
-/** The Slack plan for one card: steps and workers, else a milestone timeline, else one row for the child. */
+/** The Slack plan for one card: its steps, else a milestone timeline, else one row for the child. */
 function planModel(card: ChildCard, cfg: SlackConfig, ended: boolean) {
   const { child } = card;
   const titleMax = cfg.taskCardTitleMaxChars;
   const bodyMax = cfg.taskCardBodyMaxChars;
   const steps = card.steps ?? [];
-  const structured = steps.length > 0 || card.workers.size > 0;
+  const structured = steps.length > 0;
   let earlier = 0; // Completed milestones that no longer fit in Slack's plan.
-  // The card's own rows (steps, milestones or its label); worker rows follow and keep their own outcomes.
   let tasks: PlanTask[];
-  let workers = [...card.workers.values()].map((worker) => workerTask(worker, cfg));
-  let summary: PlanTask | undefined;
   if (structured) {
     tasks = steps.map((step, index): PlanTask => ({
       id: `${child.runId}:${step.id ?? index + 1}`,
@@ -154,7 +148,7 @@ function planModel(card: ChildCard, cfg: SlackConfig, ended: boolean) {
   } else {
     tasks = [{
       id: child.runId,
-      title: boundedText(child.label || "Background task", titleMax),
+      title: boundedText(childLabel(child), titleMax),
       status: "in_progress",
       details: activityDetails(child, ended, bodyMax, card),
     }];
@@ -180,22 +174,19 @@ function planModel(card: ChildCard, cfg: SlackConfig, ended: boolean) {
     const terminal = lastInProgress >= 0 ? lastInProgress
       : child.status === "completed" ? lastComplete
       : tasks.length - 1;
-    // A worker the card outlived did not finish, whatever the card's own outcome.
-    workers = workers.map((task) => task.status === "in_progress" ? { ...task, status: "error", details: "Stopped" } : task);
     const output = outcomeText(child, cfg);
     if (output && terminal >= 0) {
       const task = tasks[terminal];
       tasks[terminal] = { ...task, output: task.output ? boundedText(`${task.output}\n\n${output}`, bodyMax) : output };
     } else if (output) {
-      // Never put the card's result on a worker's row; a plan of only workers gets its own summary row.
-      summary = { id: `${child.runId}:summary`, title: boundedText(child.label || "Summary", titleMax), status: settled, output };
+      // A successful result must not land on an unreached step's error row.
+      tasks.push({ id: `${child.runId}:summary`, title: boundedText(childLabel(child), titleMax), status: settled, output });
     }
   }
-  tasks = [...tasks, ...workers, ...summary ? [summary] : []];
   const done = earlier + tasks.filter(({ status }) => status === "complete").length;
   const progress = `${done}/${earlier + tasks.length} complete`;
   const status = ended && child.status !== "completed" ? `${terminalLabel(child.status)} · ` : "";
-  const title = fitTitle((label) => `${status}${label ? `${label} — ` : ""}${progress}`, card.planTitle, titleMax);
+  const title = fitTitle(card.planTitle?.trim() || childLabel(child), titleMax, status, ` — ${progress}`);
   const working: PlanTask | undefined = !ended && structured ? {
     id: `${child.runId}:working`,
     title: boundedText(card.operation ?? "Working", titleMax),
@@ -252,8 +243,7 @@ function planUpdate(event: ProgressEvent): Pick<PlanSnapshot, "steps" | "planTit
 
 /** Hydrates persisted plan state from child telemetry when a card was not in memory (e.g. after restart). */
 function hydratePlanFromChild(card: ChildCard, child: ChildRunInfo): void {
-  const telemetry = "telemetry" in child && child.telemetry && typeof child.telemetry === "object"
-    ? child.telemetry as { steps?: unknown; planTitle?: unknown } : undefined;
+  const { telemetry } = child as ChildDetails;
   if (!telemetry) return;
   const plan = parsePlanFields(telemetry.steps, telemetry.planTitle);
   if (card.steps === undefined && plan.hasSteps) card.steps = plan.steps;
@@ -324,9 +314,7 @@ async function retryTerminalUpdate(send: () => Promise<void>, signal: AbortSigna
 export class ChildCardPresenter {
   private readonly cards = new Map<string, ChildCard>();
   // Suppress re-creates without retaining the child or its Slack client.
-  private readonly closedCards = new Map<string, { ended: boolean; worker?: true }>();
-  // Worker children shown as rows of an orchestrator's plan card, by the worker's card key.
-  private readonly rollups = new Map<string, { parent: ChildCard; worker: WorkerRow }>();
+  private readonly closedCards = new Map<string, { ended: boolean }>();
   private readonly waitingForParent = new Map<string, Promise<void>>();
   private readonly client = createSignalClient();
   private phase: "active" | "reconnecting" | "stopping" = "active";
@@ -400,58 +388,35 @@ export class ChildCardPresenter {
     const acceptingNewCards = cfg.subagentCards && (this.phase === "reconnecting" || (this.phase === "active" && !signal.aborted));
     if (event.type === "progress") {
       const key = cardKey(cfg.accountId, event.runId);
-      const own = this.cards.get(key);
-      const rollup = own ? undefined : this.rollups.get(key);
-      const card = own ?? rollup?.parent;
+      const card = this.cards.get(key);
       if (!acceptingNewCards || !card || card.state.kind === "terminalPending") return;
-      let priority = this.applyActivity(rollup?.worker ?? card, event, own);
-      if (own) {
-        const plan = planUpdate(event);
-        const before = JSON.stringify([own.steps, own.planTitle]);
-        if (plan.hasSteps) own.steps = plan.steps;
-        if (plan.hasTitle) own.planTitle = plan.planTitle;
-        if (cfg.subagentCardStyle === "plan" && JSON.stringify([own.steps, own.planTitle]) !== before) priority = "immediate";
-      }
+      let priority = this.applyActivity(card, event);
+      const plan = planUpdate(event);
+      const before = JSON.stringify([card.steps, card.planTitle]);
+      if (plan.hasSteps) card.steps = plan.steps;
+      if (plan.hasTitle) card.planTitle = plan.planTitle;
+      if (cfg.subagentCardStyle === "plan" && JSON.stringify([card.steps, card.planTitle]) !== before) priority = "immediate";
       return priority && this.queue(card, priority);
     }
     if (event.type !== "spawned" && event.type !== "ended") return;
     const { child } = event;
-    const slackChild = child.medium === "slack" && Boolean(child.accountId);
-    // Harness workers run as `medium: "subagent"`, often without a Slack route; they are keyed under this account.
-    const key = cardKey(slackChild && child.accountId ? child.accountId : cfg.accountId, child.runId);
-    const rolled = this.rollups.get(key);
-    if (rolled) {
-      rolled.worker.child = child;
-      const { parent } = rolled;
-      if (event.type === "ended" && acceptingNewCards && parent.state.kind === "open") return this.queue(parent, "immediate");
-      return;
-    }
+    // Only a Slack-routed child in this account can have a card.
+    if (child.medium !== "slack" || !child.accountId || !child.channelId) return;
+    const key = cardKey(child.accountId, child.runId);
     const closed = this.closedCards.get(key);
     if (closed) {
-      // A worker's tombstone only has to outlive the worker; its end needs no further suppression.
-      if (event.type === "ended" && closed.worker) this.closedCards.delete(key);
-      else if (event.type === "ended") closed.ended = true;
+      if (event.type === "ended") closed.ended = true;
       return;
     }
-    if (acceptingNewCards && cfg.subagentCardStyle === "plan" && !child.cardMessageId && !this.cards.has(key)) {
-      const parent = this.findParentCard(child);
-      if (parent) {
-        // The orchestrator's card shows this worker as a row; the worker gets no message of its own.
-        const worker: WorkerRow = { child };
-        parent.workers.set(child.runId, worker);
-        this.rollups.set(key, { parent, worker });
-        return this.queue(parent, "immediate");
-      }
-    }
-    // Only a Slack-routed child in this account gets a standalone card.
-    if (!slackChild || !child.channelId || child.accountId !== cfg.accountId) return;
+    if (child.accountId !== cfg.accountId) return;
     const existing = this.cards.get(key);
     if (event.type === "spawned" && (!acceptingNewCards || existing)) return;
+    if (!existing && !this.mayOpenCard(event.type, child)) return;
     if (existing?.state.kind === "terminalPending" || (!existing && !child.cardMessageId && !acceptingNewCards)) return;
     const card: ChildCard = existing ?? {
       state: { kind: "open" }, postToken: clients.postWeb.token ?? cfg.botToken, accountId: cfg.accountId,
       child, slot: new SlackMessageSlot(), revision: 0, lastFlushAt: 0,
-      pastMilestones: [], droppedMilestones: 0, workers: new Map(),
+      pastMilestones: [], droppedMilestones: 0,
     };
     card.child = child;
     hydratePlanFromChild(card, child);
@@ -465,8 +430,30 @@ export class ChildCardPresenter {
     return this.queue(card, "immediate");
   }
 
-  /** Maps tool and milestone activity onto a card or worker row; returns the edit priority it needs. */
-  private applyActivity(target: Activity, event: ProgressEvent, timeline?: ChildCard): ChildCard["pending"] {
+  /**
+   * Whether an event may start tracking a card this presenter does not hold. Core decides with `surface`; older cores
+   * omit it, so only a proven interactive depth-1 orchestrator qualifies. An `ended` event never creates a message:
+   * it can only repair the card Slack already has (e.g. after a restart), whatever its `surface`.
+   */
+  private mayOpenCard(type: "spawned" | "ended", child: ChildDetails): boolean {
+    const { surface, telemetry } = child;
+    if (type === "ended") return Boolean(child.cardMessageId);
+    if (surface !== undefined && surface !== "card") return false;
+    if (surface === "card") return true;
+    if (telemetry?.isOrchestrator !== true || telemetry.depth !== 1 || telemetry.profile === "reviewer"
+      || telemetry.stewardRouteProfile !== undefined
+      || BACKGROUND_SOURCES.has(telemetry.spawnerLane) || BACKGROUND_SOURCES.has(telemetry.originPrincipal?.medium)) return false;
+    try {
+      // A cron job can carry its creator's Slack principal, so only the parent session proves an interactive origin.
+      const parent = this.host.transcripts.getSession(child.parentSessionId);
+      return parent !== null && (parent.lane === "user" || parent.lane === "cli") && !BACKGROUND_SESSION_KEY.test(parent.sessionKey);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Maps tool and milestone activity onto a card; returns the edit priority it needs. */
+  private applyActivity(card: ChildCard, event: ProgressEvent): ChildCard["pending"] {
     const status = event.statusText?.trim();
     // SDK 1.3 doesn't declare activityKind. Older harnesses encode starts and milestones in statusText.
     const kind = "activityKind" in event ? event.activityKind : undefined;
@@ -479,39 +466,17 @@ export class ChildCardPresenter {
       const toolName = event.toolName ?? legacyStart ?? "";
       if (QUIET_CARD_TOOLS.has(toolName)) return;
       // A successful wrapper end must not hide more useful nested tool activity.
-      if (toolName === "codemode" && ended && target.operation && !event.isError) return;
-      target.operation = safeOperation(toolName, ended, ended && event.isError);
+      if (toolName === "codemode" && ended && card.operation && !event.isError) return;
+      card.operation = safeOperation(toolName, ended, ended && event.isError);
       return "routine";
     }
     if (kind === "routine") {
-      target.operation = safeOperation(event.toolName ?? legacyStart ?? "", false, false);
+      card.operation = safeOperation(event.toolName ?? legacyStart ?? "", false, false);
       return "routine";
     }
     if (status && (kind === "milestone" || (kind === undefined && /^\[.+\]\s+\S/s.test(status)))) {
-      if (timeline) recordMilestone(timeline, status);
-      else target.milestone = status;
+      recordMilestone(card, status);
       return "immediate";
-    }
-  }
-
-  /**
-   * An open, running card whose session (or one of its workers) spawned this child. A Slack child must share the
-   * card's account, channel and thread; a harness worker may omit any of them but must not name a different one.
-   * Children with no medium have no delivery route and never surface.
-   */
-  private findParentCard(child: ChildRunInfo): ChildCard | undefined {
-    if (child.medium !== "slack" && child.medium !== "subagent") return;
-    const strict = child.medium === "slack";
-    const matches = (value: string | null | undefined, expected: string | null | undefined) =>
-      (strict || value != null) ? (value ?? null) === (expected ?? null) : true;
-    for (const card of this.cards.values()) {
-      const parent = card.child;
-      if (card.state.kind !== "open" || parent.status !== "running" || !matches(child.accountId, card.accountId)
-        || !matches(child.channelId, parent.channelId) || !matches(child.threadId, parent.threadId)) continue;
-      if (parent.childSessionId === child.parentSessionId) return card;
-      for (const worker of card.workers.values()) {
-        if (worker.child.childSessionId === child.parentSessionId) return card;
-      }
     }
   }
 
@@ -587,14 +552,6 @@ export class ChildCardPresenter {
     card.state = { kind: "closed" };
     this.clearTimer(card);
     this.cards.delete(key);
-    for (const { child } of card.workers.values()) {
-      const workerKey = cardKey(card.accountId, child.runId);
-      this.rollups.delete(workerKey);
-      // A still-running worker never gets its own card after the orchestrator's card is gone.
-      if (child.status === "running" && !this.closedCards.has(workerKey)) {
-        this.closedCards.set(workerKey, { ended: false, worker: true });
-      }
-    }
   }
 
   private async waitForParent(card: ChildCard, parent: Promise<void>, maxMs: number): Promise<void> {
