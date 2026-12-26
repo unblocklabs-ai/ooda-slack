@@ -149,7 +149,11 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
     pluginConfig: { ...config, ...settings },
     logger: { debug: noop, info: noop, warn: (text) => warnings.push(text), error: (text) => warnings.push(text) },
     transcripts: {
-      ...{ dbPath: "", readerModuleUrl: "", eventsSince, listOutboundIntents: missing },
+      ...{ dbPath: "", readerModuleUrl: "", eventsSince },
+      listOutboundIntents: () => intents.toReversed().map(({ operationId, sessionId, runId, medium, target, status, platformReceipt }) => ({
+        intentId: operationId, sessionId, runId: runId ?? "", medium, target: target.channelId, status,
+        externalId: typeof platformReceipt?.messageId === "string" ? platformReceipt.messageId : undefined, createdAt: 0, updatedAt: 0,
+      })),
       agentId: "agent", listSessions: missing,
       getSession: (sessionId) => {
         const session = parentSessions.get(sessionId);
@@ -3088,6 +3092,58 @@ test("stop after a failed reload and failed rollback unsubscribes children, stop
   assert.equal(f.cardIds.has(child.runId), false);
 });
 
+test("every chunk retries a 429 inline and a committed operation replays its first timestamp", async t => {
+  const f = fixture(t, { formatMrkdwn: false, rateLimitMaxWaitMs: 1000 });
+  await f.start();
+  assert.equal(f.medium.supportsIdempotentDelivery, true);
+  const target = { channelId: "C123" };
+  f.host.recordOutboundIntent({ sessionId: "cron", operationId: "wake:r", medium: "slack", target, status: "in_flight" });
+  let calls = 0;
+  f.controls.slack = async method => {
+    if (method === "chat.postMessage" && ++calls % 2) throw { code: ErrorCode.RateLimitedError, retryAfter: 0 };
+  };
+  const text = "x".repeat(4000);
+  const send = () => f.medium.deliver(target, text, { operationId: "wake:r", runId: "r" });
+  const first = await send();
+  assert.equal(first.messageId, [...f.messages.keys()][0]);
+  assert.deepEqual(await send(), first);
+  assert.equal(calls, 4);
+  assert.equal([...f.messages.values()].join(""), text);
+  assert.deepEqual(f.intents.slice(1).map(i => [i.sessionId, i.operationId, i.status]), [
+    ["cron", "wake:r:0", "in_flight"], ["cron", "wake:r:0", "committed"],
+    ["cron", "wake:r:1", "in_flight"], ["cron", "wake:r:1", "committed"],
+  ]);
+});
+
+test("a definite rejection resumes at the failed chunk, and uncertain writes never repeat", async t => {
+  const f = fixture(t, { formatMrkdwn: false, rateLimitMaxAttempts: 1 });
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const target = { channelId: "C123", threadId: "1.0" };
+  const body = "x".repeat(4000);
+  const send = (operationId = "reply") => f.medium.deliver(target, body, { operationId });
+  let calls = 0;
+  f.controls.slack = async method => {
+    if (method !== "chat.postMessage") return;
+    calls++;
+    if (calls === 1 || calls === 3) throw { code: ErrorCode.RateLimitedError, retryAfter: 1 };
+    if (calls > 4) throw new Error("network disconnected");
+  };
+  await assert.rejects(send(), { definiteNotDelivered: true });
+  await assert.rejects(send(), { code: ErrorCode.RateLimitedError });
+  assert.deepEqual(f.intents.filter(i => i.status !== "in_flight").map(i => [i.operationId, i.status]),
+    [["reply:0", "failed"], ["reply:0", "committed"], ["reply:1", "failed"]]);
+  await send();
+  assert.equal(calls, 4);
+  assert.equal([...f.messages.values()].join(""), body);
+  await assert.rejects(send("unknown"), /may already exist/);
+  await assert.rejects(send("unknown"), /may already exist/);
+  f.host.recordOutboundIntent({ sessionId: "other", operationId: "pending:0", medium: "slack", target, status: "in_flight" });
+  await assert.rejects(send("pending"), /may already exist/);
+  assert.equal(calls, 5);
+});
+
 test("multi-chunk delivery keeps its run and account across reload, with an intent per post", async (t) => {
   const f = fixture(t, { formatMrkdwn: false });
   const firstPost = gate();
@@ -3591,6 +3647,27 @@ function planProgressEvent(child: ChildRunInfo, fields: Record<string, unknown>)
   return { ...childProgress(child), activityKind: "milestone", ...fields } as ChildLifecycleEvent;
 }
 
+test("parallel open cards share Retry-After and converge after rejected creates and edits", async t => {
+  const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map(listener => listener(event)));
+  const children = Array.from({ length: 5 }, (_, i) => ({ ...researchChild(), runId: `parallel-${i}` }));
+  await f.start();
+  const [first, ...rest] = children;
+  await publish({ type: "spawned", child: first });
+  const reject = new Set(["chat.update", "chat.postMessage"]);
+  f.controls.slack = async method => {
+    if (reject.delete(method)) throw { code: ErrorCode.RateLimitedError, retryAfter: 0.05 };
+  };
+  await publish(planProgressEvent(first, { statusText: "[check] Reviewing" }));
+  const rejectedAt = cardWrites(f).at(-1)!.at;
+  for (const child of rest) await publish({ type: "spawned", child });
+  assert.equal(cardWrites(f).length, 2, "other cards wait too");
+  await until(() => f.cardIds.size === children.length && !!f.messages.get(f.cardIds.get(first.runId)!)?.includes("Reviewing"));
+  assert.ok(cardWrites(f).slice(2).every(write => write.at - rejectedAt >= 45));
+  assert.equal(cardWrites(f).filter(write => write.method === "chat.update").length, 2);
+  assert.equal(f.messages.size, children.length);
+});
+
 test("plan cards render report_progress steps with a live Working row and X/Y complete header", async (t) => {
   const f = fixture(t, { subagentCards: true, subagentCardUpdateIntervalMs: 0 });
   assert.equal(normalizeSlackConfig({}, stateDir).subagentCardStyle, "plan");
@@ -3616,6 +3693,11 @@ test("plan cards render report_progress steps with a live Working row and X/Y co
   await publish({ ...childProgress(child), activityKind: "tool_start", toolName: "bash", statusText: "bash -lc 'cat secret.txt'" });
   assert.deepEqual(planRows(planIn(cardWrites(f).at(-1)?.args))[0], [`${child.runId}:working`, "Running a command", "pending"]);
 
+  const beforeReport = cardWrites(f).length;
+  await publish({ ...childProgress(child), activityKind: "tool_start", toolName: "report" });
+  await publish({ ...childProgress(child), activityKind: "tool_end", toolName: "report" });
+  await publish({ ...childProgress(child), activityKind: "routine", toolName: "report" });
+  assert.equal(cardWrites(f).length, beforeReport);
   await publish(planProgressEvent(child, { statusText: "[write] Drafting", planTitle: "Report", steps: [
     { id: "gather", title: "Gather sources", status: "complete" }, { id: "write", title: "Write report", status: "in_progress" },
   ] }));

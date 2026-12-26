@@ -132,7 +132,18 @@ export function beginSlackWrite(host: OodaHostContext, source: DeliverySource, t
   };
 }
 
+/** Only a rejection of the first chunk proves the whole delivery wrote nothing. */
+export class SlackDeliveryRejectedError extends Error {
+  readonly definiteNotDelivered = true;
+
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : "Slack rejected the delivery", { cause });
+  }
+}
+
 export class SlackPostUncertainError extends Error {
+  readonly outcomeUnknown = true;
+
   constructor(cause: unknown) {
     super("Slack message may already exist; do not resend", { cause });
   }

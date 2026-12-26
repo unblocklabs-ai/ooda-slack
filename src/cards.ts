@@ -40,6 +40,7 @@ interface ChildCard extends Activity, PlanSnapshot {
   slot: SlackMessageSlot;
   revision: number;
   lastFlushAt: number;
+  jitterMs: number;
   pending?: "routine" | "immediate";
   timer?: ReturnType<typeof setTimeout>;
   releaseParentWait?: () => void;
@@ -312,6 +313,7 @@ async function retryTerminalUpdate(send: () => Promise<void>, signal: AbortSigna
 }
 
 export class ChildCardPresenter {
+  private backoffUntil = 0;
   private readonly cards = new Map<string, ChildCard>();
   // Suppress re-creates without retaining the child or its Slack client.
   private readonly closedCards = new Map<string, { ended: boolean }>();
@@ -415,7 +417,7 @@ export class ChildCardPresenter {
     if (existing?.state.kind === "terminalPending" || (!existing && !child.cardMessageId && !acceptingNewCards)) return;
     const card: ChildCard = existing ?? {
       state: { kind: "open" }, postToken: clients.postWeb.token ?? cfg.botToken, accountId: cfg.accountId,
-      child, slot: new SlackMessageSlot(), revision: 0, lastFlushAt: 0,
+      child, slot: new SlackMessageSlot(), revision: 0, lastFlushAt: 0, jitterMs: Math.random() * 100,
       pastMilestones: [], droppedMilestones: 0,
     };
     card.child = child;
@@ -462,16 +464,16 @@ export class ChildCardPresenter {
       && (event.durationMs !== undefined || event.isError !== undefined));
     const started = kind === "tool_start" || (kind === undefined && !ended
       && (legacyStart !== undefined || event.toolName !== undefined));
+    const toolName = event.toolName ?? legacyStart ?? "";
+    if ((started || ended || kind === "routine") && QUIET_CARD_TOOLS.has(toolName)) return;
     if (started || ended) {
-      const toolName = event.toolName ?? legacyStart ?? "";
-      if (QUIET_CARD_TOOLS.has(toolName)) return;
       // A successful wrapper end must not hide more useful nested tool activity.
       if (toolName === "codemode" && ended && card.operation && !event.isError) return;
       card.operation = safeOperation(toolName, ended, ended && event.isError);
       return "routine";
     }
     if (kind === "routine") {
-      card.operation = safeOperation(event.toolName ?? legacyStart ?? "", false, false);
+      card.operation = safeOperation(toolName, false, false);
       return "routine";
     }
     if (status && (kind === "milestone" || (kind === undefined && /^\[.+\]\s+\S/s.test(status)))) {
@@ -486,14 +488,17 @@ export class ChildCardPresenter {
   }
 
   private queue(card: ChildCard, priority: NonNullable<ChildCard["pending"]>): Promise<void> | undefined {
+    if (priority === "immediate" && card.pending === "routine") this.clearTimer(card);
     if (card.pending !== "immediate") card.pending = priority;
     if (card.inFlight && priority === "routine") return;
     return this.schedule(card);
   }
 
-  private waitForRoutine(card: ChildCard): number {
+  private waitForRender(card: ChildCard): number {
+    if (card.state.kind !== "open") return 0;
     const { subagentCardUpdateIntervalMs: interval } = this.clients().cfg;
-    return card.pending === "routine" && interval ? Math.max(0, card.lastFlushAt + interval - Date.now()) : 0;
+    const routineAt = card.pending === "routine" ? card.lastFlushAt + interval : 0;
+    return Math.max(0, routineAt - Date.now(), this.backoffUntil ? this.backoffUntil + card.jitterMs - performance.now() : 0);
   }
 
   private schedule(card: ChildCard): Promise<void> | undefined {
@@ -501,7 +506,7 @@ export class ChildCardPresenter {
     const { signal } = this.clients();
     if (this.phase !== "active" || signal.aborted || card.state.kind === "closed"
       || (card.state.kind === "terminalPending" ? this.terminalSignal().aborted : !card.pending)) return;
-    const wait = this.waitForRoutine(card);
+    const wait = this.waitForRender(card);
     if (wait) {
       card.timer ??= setTimeout(() => {
         card.timer = undefined;
@@ -530,7 +535,7 @@ export class ChildCardPresenter {
         const creating = card.slot.empty && !card.child.cardMessageId && terminal?.delivery !== "replace";
         if (creating && !this.clients().cfg.subagentCards) return this.close(card);
         if (terminal ? (this.terminalSignal().aborted || (creating && signal.aborted))
-          : (signal.aborted || !card.pending || this.waitForRoutine(card))) return;
+          : (signal.aborted || !card.pending || this.waitForRender(card))) return;
         card.pending = undefined;
         const result = await this.render(card, signal, terminal);
         card.lastFlushAt = Date.now();
@@ -632,7 +637,7 @@ export class ChildCardPresenter {
       const result = await card.slot.render(content.key, {
         post: (operationId) => sendWithFallback((blocks) =>
           this.client.run(postToken, postSignal, async (postWeb) => (await postSlack(this.host, { postWeb, cfg, signal: postSignal, onPosted },
-            target, text, blocks, { ...source, operationId }, undefined, postSignal)).ts!), postSignal),
+            target, text, blocks, { ...source, operationId }, terminal ? undefined : 0, postSignal)).ts!), postSignal),
         update: async (ts) => {
           action = "update";
           messageId = ts;
@@ -659,6 +664,14 @@ export class ChildCardPresenter {
       if (ended && (messageId || replacing) && terminalSignal.aborted && !card.slot.uncertain
         && !isPermanentUpdateRejection(code)) return "interrupted";
       if (!ended && signal.aborted) return;
+      if (!ended && isRateLimited(error)) {
+        // Share Retry-After across open cards (floor 0 to 1s; preserve positive values). A newer render may already be pending.
+        const seconds = typeof error.retryAfter === "number" && Number.isFinite(error.retryAfter) && error.retryAfter > 0
+          ? error.retryAfter : 1;
+        this.backoffUntil = Math.max(this.backoffUntil, performance.now() + seconds * 1000);
+        if (card.state.kind === "open" && this.clients().cfg.subagentCards) card.pending = "immediate";
+        return;
+      }
       this.host.logger.warn("Slack subagent card write failed", {
         ...source, ...target, action, messageId, slackError: code ?? "unconfirmed",
       });

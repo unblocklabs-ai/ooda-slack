@@ -4,7 +4,7 @@ import { ErrorCode, WebClient, type ConversationsRepliesResponse, type WebAPICal
 import { isIngressDeniedError, KeyedQueue, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, DispatchAcceptedTurnInput, InboundAttachment, InboundImage,
-  MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
+  MediumDeliveryOptions, MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
 } from "@unblocklabs/ooda-sdk";
 import { ChildCardPresenter } from "./cards.js";
 import { ambientSlackEvent, routeSlackEvent, slackSenderWorkspace, slackSessionKey, type SlackInboundEvent } from "./classify.js";
@@ -12,7 +12,7 @@ import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
 import { formatSlackText } from "./mrkdwn.js";
-import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, slackBlocks, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting, type SlackReceiptDetails } from "./outbound.js";
+import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, SlackDeliveryRejectedError, SlackPostUncertainError, slackBlocks, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting, type SlackReceiptDetails } from "./outbound.js";
 import { SlackReply } from "./reply.js";
 import { ReplyWriter, type ReplyTargetClaim } from "./writer.js";
 
@@ -71,6 +71,7 @@ type ReplySource = { sessionId: string; principal: Principal };
 
 export class SlackAdapter implements OodaMedium {
   readonly id = "slack";
+  readonly supportsIdempotentDelivery = true;
   readonly host: OodaHostContext;
   private cfg: SlackConfig;
   private web: WebClient;
@@ -810,15 +811,26 @@ export class SlackAdapter implements OodaMedium {
     const formatted = formatSlackText(text, posting.cfg.formatMrkdwn && !blocks);
     const chunks = splitSlackText(formatted || (blocks?.length ? "Slack message" : ""));
     const posts = [];
-    const maxWaitMs = chunks.length === 1 ? posting.cfg.rateLimitMaxWaitMs : 0;
     for (const [index, chunk] of chunks.entries()) {
+      const chunkSource = source?.operationId ? { ...source, operationId: `${source.operationId}:${index}` } : source;
+      if (chunkSource?.operationId) {
+        const previous = this.intent(chunkSource.operationId, chunkSource);
+        if (previous && previous.status !== "failed") {
+          if (previous.status !== "committed" && previous.status !== "delivered") {
+            throw new SlackPostUncertainError(new Error(`Chunk ${index} is ${previous.status}`));
+          }
+          posts.push({ ok: true, ts: previous.externalId });
+          continue;
+        }
+      }
       try {
-        posts.push(await postSlack(this.host, posting, target, chunk, index === 0 ? blocks : undefined, source, maxWaitMs));
+        posts.push(await postSlack(this.host, posting, target, chunk, index === 0 ? blocks : undefined, chunkSource));
       } catch (error) {
         if (target.threadId && !isDefiniteCreateRejection(error)) {
           this.invalidateThreadMiss(target.channelId, target.threadId, target.accountId);
         }
         if (evictDm && STALE_DM_ERRORS.has(slackError(error) ?? "")) evictDm();
+        if (index === 0 && source?.operationId && isDefiniteCreateRejection(error)) throw new SlackDeliveryRejectedError(error);
         throw error;
       }
       if (index === 0) onSent?.();
@@ -867,14 +879,28 @@ export class SlackAdapter implements OodaMedium {
     return (await this.resolveDelivery(target, this.posting())).destination;
   }
 
-  async deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown; runId?: string }): Promise<{ messageId?: string }> {
+  private intent(operationId: string, scope?: { sessionId?: string; runId?: string }) {
+    // Older transcript readers ignore the optional operationId filter; include session/run when known.
+    const query = {
+      operationId,
+      ...(scope?.sessionId && { sessionId: scope.sessionId }),
+      ...(scope?.runId && { runId: scope.runId }),
+      limit: 0,
+    };
+    return this.host.transcripts.listOutboundIntents(query).find(row => row.intentId === operationId);
+  }
+
+  async deliver(target: MediumDeliveryTarget, text: string, opts?: MediumDeliveryOptions): Promise<{ messageId?: string }> {
     const posting = this.posting();
     const resolved = await this.resolveDelivery(target, posting);
     const { channelId, threadId } = resolved.destination;
     const chatType = channelId.startsWith("D") ? "direct" : "channel";
     const key = slackSessionKey(chatType, channelId, threadId);
-    const session = this.host.transcripts.getSessionByKey(key);
-    const source = session ? { sessionId: session.sessionId, runId: opts?.runId } : undefined;
+    // A cron/CLI delivery may have no Slack session. Its enclosing intent still owns a durable session.
+    const operationId = opts?.operationId;
+    const sessionId = (operationId && this.intent(operationId, { runId: opts?.runId })?.sessionId) || this.host.transcripts.getSessionByKey(key)?.sessionId;
+    if (operationId && !sessionId) throw new SlackDeliveryRejectedError(new Error("Missing Slack delivery session"));
+    const source = sessionId ? { sessionId, runId: opts?.runId, operationId } : undefined;
     const native = opts?.native;
     let blocks: unknown;
     if (Array.isArray(native)) blocks = native;

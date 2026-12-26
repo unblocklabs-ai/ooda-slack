@@ -44,7 +44,7 @@ export function richText(text: string | undefined, max: number): RichTextBlock |
 
 /** Card/outcome bookkeeping tools that should never overwrite a child card's live operation line. */
 export const QUIET_CARD_TOOLS: ReadonlySet<string> = new Set([
-  "report_progress", "report_outcome",
+  "report", "report_progress", "report_outcome",
 ]);
 
 /** Never render tool names or args directly. */
@@ -57,6 +57,7 @@ export function safeOperation(toolName: string, ended: boolean, isError?: boolea
       return ended ? "Edited a file" : "Editing a file";
     case "list_files": case "glob": case "grep": case "find_files": case "search_files":
       return ended ? "Searched files" : "Searching files";
+    case "subagents": return ended ? "Coordinated workers" : "Coordinating workers";
     case "codemode": return ended ? "Ran a script" : "Running a script";
     case "web_search": return ended ? "Searched the web" : "Searching the web";
     case "web_fetch": return ended ? "Fetched a page" : "Fetching a page";
