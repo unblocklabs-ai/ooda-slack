@@ -83,6 +83,13 @@ function slackOrigin(event: SlackInboundEvent, cfg: SlackConfig, botUserId: stri
   return { userId, chatType, rule, defaults, isBot, allowBots, policy };
 }
 
+const SLACK_HTML_ENTITIES: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">" };
+
+/** Decodes Slack's three mrkdwn-escaped text entities in a single pass (never double-decoding `&amp;lt;`). */
+export function decodeSlackEntities(text: string): string {
+  return text.replace(/&(?:amp|lt|gt);/g, (entity) => SLACK_HTML_ENTITIES[entity] ?? entity);
+}
+
 /** Matches complete `<@UBOT>` or Slack's labeled `<@UBOT|Name>` mention tokens. */
 function mentionsBot(text: string | undefined, botUserId: string): boolean {
   if (!text || !botUserId) return false;
@@ -141,7 +148,7 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
   const requiresParticipatingThread = requireMention && !mentioned;
   if (requiresParticipatingThread && (!event.thread_ts || !wakeOnParticipatingThread)) return null;
 
-  const prompt = text.trim();
+  const prompt = decodeSlackEntities(text).trim();
   if (!prompt && !event.files?.length) return null;
 
   const allowSilentReply = chatType === "direct"

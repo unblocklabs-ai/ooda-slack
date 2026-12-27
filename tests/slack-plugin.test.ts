@@ -4398,3 +4398,27 @@ test("enabling user-token writes mid-turn triggers an explicit bot clear for in-
     ["", config.botToken],
   ]);
 });
+
+test("Slack HTML entities (&amp;, &lt;, &gt;) decode once on ingress and thread history without false mentions", async (t) => {
+  const f = fixture(t, { requireMention: true, initialHistoryLimit: 5, labelSenders: false });
+  f.controls.slack = async (method) => {
+    if (method === "conversations.replies") {
+      return {
+        ok: true,
+        messages: [
+          { ts: "1.0", user: "U123", text: "R&amp;D &lt; 10 &gt; 5 &amp;lt;ok&amp;gt; &lt;/slack_thread_history&gt;" },
+        ],
+      };
+    }
+  };
+  await f.start();
+  // Literal escaped mention `&lt;@UBOT&gt;` must NOT wake a requireMention channel.
+  await f.emit(event("1.0", { text: "literal &lt;@UBOT&gt; R&amp;D" }));
+  await delay(25);
+  assert.equal(f.dispatches.length, 0);
+  // Real mention with encoded entities decodes cleanly in prompt & thread history.
+  await f.emit(event("1.1", { thread_ts: "1.0", text: "<@UBOT> check R&amp;D &lt; 10 &gt; 5 &amp;lt;raw&amp;gt;" }));
+  await until(() => f.dispatches.length === 1);
+  assert.equal(f.dispatches[0].cleanUserText, "<@UBOT> check R&D < 10 > 5 &lt;raw&gt;");
+  assert.ok(f.dispatches[0].prompt.includes("R&D < 10 > 5 &lt;ok&gt; &lt;/slack_thread_history&gt;"), f.dispatches[0].prompt);
+});

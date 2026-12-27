@@ -7,7 +7,7 @@ import type {
   MediumDeliveryOptions, MediumDeliveryTarget, OodaHostContext, OodaMedium, Principal,
 } from "@unblocklabs/ooda-sdk";
 import { ChildCardPresenter } from "./cards.js";
-import { ambientSlackEvent, routeSlackEvent, slackSenderWorkspace, slackSessionKey, type SlackInboundEvent } from "./classify.js";
+import { ambientSlackEvent, decodeSlackEntities, routeSlackEvent, slackSenderWorkspace, slackSessionKey, type SlackInboundEvent } from "./classify.js";
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
@@ -458,7 +458,7 @@ export class SlackAdapter implements OodaMedium {
         pointer: { medium: "slack", channelId, ...thread, messageId: ts },
         payload: {
           channelId, ...(threadTs && { threadTs }), ts, userId: ambient.userId, chatType: ambient.chatType,
-          hasFiles: Boolean(event.files?.length), ...(cfg.observeAmbient.storeText && { text: event.text ?? "" }),
+          hasFiles: Boolean(event.files?.length), ...(cfg.observeAmbient.storeText && { text: decodeSlackEntities(event.text ?? "") }),
         },
         summary: "Ambient Slack message",
         selfCaused: false,
@@ -599,7 +599,7 @@ export class SlackAdapter implements OodaMedium {
     const before = Number(event.ts);
     const messages = rawMessages.flatMap(({ ts, text, user, bot_id, bot_profile, username }) => {
       const time = Number(ts);
-      const body = text?.trim();
+      const body = text ? decodeSlackEntities(text).trim() : "";
       const senderUser = user?.trim() || undefined;
       const botName = bot_profile?.name?.trim() || username?.trim() || undefined;
       const botId = bot_id?.trim() || bot_profile?.id?.trim() || undefined;
