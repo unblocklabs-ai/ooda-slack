@@ -9,8 +9,7 @@ import { downloadSlackFile } from "./files.js";
 import { parseSlackAddress, slackBlocks, withTimeoutSignal, type SlackBlocks } from "./outbound.js";
 
 const string: JsonSchemaObject = { type: "string" };
-const SAME_THREAD_HINT = "Posted to the user's thread. "
-  + "Return your report and remaining artifacts to your parent instead of summarizing here.";
+const SAME_THREAD_HINT = "Posted to the originating user thread.";
 const addressing = { channel: string, target: string, threadId: string, ts: string };
 
 function schema(actions: string[], properties: Record<string, JsonSchemaObject>): JsonSchemaObject {

@@ -4097,7 +4097,7 @@ test("subagent writes into their originating thread return a soft hint; other ta
     assert.equal(JSON.parse(content.text).hint, result.details?.hint, "the model sees the hint in one valid JSON result");
     return result.details?.hint;
   };
-  const expected = "Posted to the user's thread. Return your report and remaining artifacts to your parent instead of summarizing here.";
+  const expected = "Posted to the originating user thread.";
   for (const action of [{ action: "send" }, { action: "upload-file", path }]) {
     for (const lane of ["subagent", "cron"] as const) {
       assert.equal(await hint(action, { lane }), lane === "subagent" ? expected : undefined, `${action.action} from ${lane}`);

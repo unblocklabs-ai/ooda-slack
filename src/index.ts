@@ -24,7 +24,7 @@ export default defineOodaPlugin({
         const { systemPrompt, skills } = medium.channelOverrides(principal.channelId);
         const systemPromptAdditions = systemPrompt ? [systemPrompt] : [];
         if (skills?.length) {
-          systemPromptAdditions.push(`Load and follow these skills for requests in this Slack channel: ${skills.join(", ")}.`);
+          systemPromptAdditions.push(`Skills configured for this Slack channel (load when relevant): ${skills.join(", ")}.`);
         }
         return systemPromptAdditions.length ? { systemPromptAdditions } : null;
       },
