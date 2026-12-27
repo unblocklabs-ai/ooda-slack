@@ -84,16 +84,24 @@ export class SlackReply {
   private async appendNative(stream: NativeStream, text: string, signal?: AbortSignal): Promise<void> {
     const tail = text.slice(stream.offset);
     if (!tail) return;
+    const endWrite = this.writer.beginWrite();
     try {
       const result = await this.writer.streamWrite(signal, () => stream.streamer.append({ markdown_text: tail }));
       stream.offset = text.length;
-      if (result !== null) {
+      if (result === null) {
+        endWrite("noop");
+      } else {
         const ts = stream.streamer.ts;
-        if (!result.ok || !ts) throw new Error("Slack stream append did not confirm a message timestamp");
+        if (!result.ok || !ts) {
+          endWrite("uncertain");
+          throw new Error("Slack stream append did not confirm a message timestamp");
+        }
         stream.ts = ts;
+        endWrite("sent");
         this.writer.confirmVisible();
       }
     } catch (error) {
+      endWrite(!stream.ts && isDefiniteCreateRejection(error) ? "noop" : "uncertain");
       this.failNative(stream, error, "append");
     }
   }
@@ -124,11 +132,17 @@ export class SlackReply {
     if (!rewritten) await this.appendNative(stream, text, this.flushSignal());
     if (this.delivery.kind !== "native") return false;
     let ts: string | undefined;
+    const endWrite = this.writer.beginWrite();
     try {
       const result = await this.writer.streamWrite(this.flushSignal(), () => stream.streamer.stop());
       ts = result.ts ?? result.message?.ts ?? stream.streamer.ts;
-      if (!result.ok || !ts) throw new Error("Slack stopStream did not confirm a message timestamp");
+      if (!result.ok || !ts) {
+        endWrite("uncertain");
+        throw new Error("Slack stopStream did not confirm a message timestamp");
+      }
+      endWrite("sent");
     } catch (error) {
+      endWrite(!stream.ts && isDefiniteCreateRejection(error) ? "noop" : "uncertain");
       this.failNative(stream, error, "stop");
       return false;
     }

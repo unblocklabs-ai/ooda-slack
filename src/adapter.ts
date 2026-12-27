@@ -14,6 +14,7 @@ import { downloadSlackFile } from "./files.js";
 import { formatSlackText } from "./mrkdwn.js";
 import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, SlackDeliveryRejectedError, SlackPostUncertainError, slackBlocks, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting, type SlackReceiptDetails } from "./outbound.js";
 import { SlackReply } from "./reply.js";
+import { SlackStatus, type WriteAttemptOutcome } from "./status.js";
 import { ReplyWriter, type ReplyTargetClaim } from "./writer.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
@@ -72,6 +73,12 @@ type SocketEnvelope = {
   retry_num?: number;
 };
 type ResolvedDelivery = { destination: MediumDeliveryTarget; evictDm?: () => void };
+/** `edited` changes an existing message; `posted` and `uploaded` add new entries. */
+type ReplyWrite = "posted" | "uploaded" | "edited";
+type ReplyWriteHooks = {
+  beginWrite(target: MediumDeliveryTarget): (outcome: WriteAttemptOutcome) => void;
+  confirm(target: MediumDeliveryTarget, write: ReplyWrite, token?: string): void;
+};
 type ReplySource = { sessionId: string; principal: Principal };
 
 export class SlackAdapter implements OodaMedium {
@@ -101,10 +108,11 @@ export class SlackAdapter implements OodaMedium {
   private readonly ingress = new KeyedQueue();
   private readonly turns = new KeyedQueue();
   private readonly cards: ChildCardPresenter;
+  private readonly status: SlackStatus;
   private readonly dmClient = createSignalClient();
   private readonly threadClient = createSignalClient();
   private readonly firstReplies = new Map<string, { messageId: string; status: "unused" | "sending" | "reserved" | "used" }>();
-  private readonly visibleReplies = new Map<string, (target: MediumDeliveryTarget) => void>();
+  private readonly replyWrites = new Map<string, ReplyWriteHooks>();
   readonly directory: SlackDirectory = createSlackDirectory(() => ({
     token: this.cfg.userToken ?? this.cfg.botToken, shutdown: this.shutdown.signal,
   }));
@@ -116,6 +124,7 @@ export class SlackAdapter implements OodaMedium {
     this.web = new WebClient(this.cfg.botToken);
     this.postWeb = postClient(writeToken(this.cfg));
     this.userWeb = this.cfg.userToken ? new WebClient(this.cfg.userToken) : undefined;
+    this.status = new SlackStatus(host.logger);
     this.cards = new ChildCardPresenter(host, () => this.posting(), () => this.terminalCards.signal);
   }
 
@@ -179,12 +188,12 @@ export class SlackAdapter implements OodaMedium {
   private recoverIngress(cfg: SlackConfig): void {
     const pending = this.host.listPendingIngress?.("slack", { accountId: cfg.accountId }) ?? [];
     for (const { sessionId, eventId, sessionKey, prompt, principal, recoveryMeta } of pending.toSorted((a, b) => a.seq - b.seq)) {
-      const { cleanUserText, firstReplyOnly } = recoveryMeta ?? {};
+      const { cleanUserText, firstReplyOnly, allowSilentReply } = recoveryMeta ?? {};
       void this.track(this.turns.enqueue(sessionId, () => this.runReply({
         sessionId, ingressEventId: eventId, sessionKey, prompt, principal,
         cleanUserText: typeof cleanUserText === "string" ? cleanUserText
           : this.host.transcripts.readActiveBranch(sessionId)?.events.find((event) => event.eventId === eventId)?.visibility.display ?? "",
-      }, firstReplyOnly === true)), "Slack pending ingress recovery failed");
+      }, firstReplyOnly === true, allowSilentReply === true)), "Slack pending ingress recovery failed");
     }
   }
 
@@ -241,7 +250,10 @@ export class SlackAdapter implements OodaMedium {
       const previousWeb = this.web;
       const previousPostWeb = this.postWeb;
       const previousUserWeb = this.userWeb;
-      if (next.botToken !== previous.botToken) this.web = new WebClient(next.botToken);
+      if (next.botToken !== previous.botToken) {
+        this.web = new WebClient(next.botToken);
+        this.status.reset();
+      }
       if (writeToken(next) !== writeToken(previous)) this.postWeb = postClient(writeToken(next));
       if (next.userToken !== previous.userToken) this.userWeb = next.userToken ? new WebClient(next.userToken) : undefined;
       this.cfg = next;
@@ -399,7 +411,7 @@ export class SlackAdapter implements OodaMedium {
       // Only event-bound dispatch can claim and settle a committed ingress row.
       const work = this.turns.enqueue(sessionId, () => this.runReply({
         sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, cleanUserText, principal, images,
-      }, firstReplyOnly));
+      }, firstReplyOnly, allowSilentReply));
       void this.track(work.finally(async () => {
         if (cfg.ackReaction && await added) await this.react("remove", event, cfg.ackReaction);
       }), "Slack turn handling failed");
@@ -693,15 +705,21 @@ export class SlackAdapter implements OodaMedium {
     }
   }
 
-  private async runReply(request: SlackDispatch, firstReplyOnly: boolean): Promise<void> {
+  private async runReply(request: SlackDispatch, firstReplyOnly: boolean, allowSilentReply: boolean): Promise<void> {
     const { principal, sessionId } = request;
     if (!principal.channelId) throw new Error("Slack turn missing channel ID");
     const origin = { channelId: principal.channelId, threadId: principal.threadId, accountId: principal.accountId };
     const clients = this.posting();
     const { cfg } = clients;
     const writer = new ReplyWriter(this.host, { ...clients, target: origin }, sessionId,
-      (target) => this.claimReplyTarget(target, request), () => confirmWrite());
+      (target) => this.claimReplyTarget(target, request),
+      (target) => confirmWrite(target, "posted", clients.postWeb.token),
+      (target) => inOriginThread(target) ? status.beginWrite() : () => {});
     const reply = new SlackReply(writer, { teamId: principal.workspaceId, userId: principal.userId }, request.lane);
+    const botToken = this.web.token;
+    const status = this.status.turn({
+      token: botToken, cfg, signal: clients.signal, channelId: origin.channelId, threadId: origin.threadId, allowSilentReply,
+    });
     const releaseParent = this.cards.beginParent(sessionId);
     let acceptingEvents = true;
     let started = false;
@@ -716,21 +734,31 @@ export class SlackAdapter implements OodaMedium {
         }
       });
     };
-    const confirmWrite = () => {
+    const inOriginThread = (target: MediumDeliveryTarget) => target.accountId === cfg.accountId
+      && target.channelId === origin.channelId && (target.threadId ?? null) === (origin.threadId ?? null);
+    const confirmWrite = (target: MediumDeliveryTarget, write: ReplyWrite, token?: string) => {
       releaseParent();
       armPresence();
+      // An edit leaves the status up. Only a message posted by the bot itself is documented to clear it.
+      if (write !== "edited" && inOriginThread(target)) {
+        status.markVisible(write === "posted" && token === botToken);
+      }
     };
-    this.visibleReplies.set(sessionId, (target) => {
-      if (target.accountId === cfg.accountId && target.channelId === origin.channelId
-        && (target.threadId ?? null) === (origin.threadId ?? null)) confirmWrite();
+    this.replyWrites.set(sessionId, {
+      beginWrite: (target) => inOriginThread(target) ? status.beginWrite() : () => {},
+      confirm: (target, write, token) => {
+        if (inOriginThread(target)) confirmWrite(target, write, token);
+      },
     });
     if (firstReplyOnly && principal.messageId) this.firstReplies.set(sessionId, { messageId: principal.messageId, status: "unused" });
     const stopPresence = () => {
       acceptingEvents = false;
       cancelPresence?.();
+      status.freeze();
     };
     armPresence();
     try {
+      status.start();
       let result;
       try {
         const { model, runner, thinkingLevel } = this.channelOverrides(principal.channelId);
@@ -745,6 +773,7 @@ export class SlackAdapter implements OodaMedium {
             started = true;
             if (!cancelPresence) armPresence();
           }
+          status.onEvent(event);
           reply.onEvent(event);
         } });
       } catch (error) {
@@ -765,8 +794,9 @@ export class SlackAdapter implements OodaMedium {
     } finally {
       stopPresence();
       releaseParent();
-      this.visibleReplies.delete(sessionId);
+      this.replyWrites.delete(sessionId);
       this.firstReplies.delete(sessionId);
+      await status.clear();
     }
   }
 
@@ -787,18 +817,22 @@ export class SlackAdapter implements OodaMedium {
     assertSlackAccount(target, this.cfg.accountId);
     const address = { ...target, accountId: this.cfg.accountId };
     let result: T;
+    const endWrite = action === "upload" ? this.replyWrites.get(source.sessionId)?.beginWrite(address) : undefined;
     try {
       result = await writeSlack(this.host, source, address, action, call, messageId, undefined, details);
     } catch (error) {
-      if (action === "upload" && address.threadId && !isDefiniteCreateRejection(error)) {
+      const rejected = isDefiniteCreateRejection(error);
+      endWrite?.(rejected ? "noop" : "uncertain");
+      if (action === "upload" && address.threadId && !rejected) {
         this.invalidateThreadMiss(address.channelId, address.threadId, address.accountId);
       }
       throw error;
     }
+    endWrite?.("sent");
     if (action === "upload" && address.threadId) {
       this.rememberPostedThread(address.channelId, address.threadId, address.accountId);
     }
-    if (action !== "delete") this.visibleReplies.get(source.sessionId)?.(address);
+    if (action !== "delete") this.replyWrites.get(source.sessionId)?.confirm(address, action === "upload" ? "uploaded" : "edited");
     return result;
   }
 
@@ -831,18 +865,22 @@ export class SlackAdapter implements OodaMedium {
           continue;
         }
       }
+      const endWrite = source ? this.replyWrites.get(source.sessionId)?.beginWrite(target) : undefined;
       try {
         posts.push(await postSlack(this.host, posting, target, chunk, index === 0 ? blocks : undefined, chunkSource));
       } catch (error) {
-        if (target.threadId && !isDefiniteCreateRejection(error)) {
+        const rejected = isDefiniteCreateRejection(error);
+        endWrite?.(rejected ? "noop" : "uncertain");
+        if (target.threadId && !rejected) {
           this.invalidateThreadMiss(target.channelId, target.threadId, target.accountId);
         }
         if (evictDm && STALE_DM_ERRORS.has(slackError(error) ?? "")) evictDm();
-        if (index === 0 && source?.operationId && isDefiniteCreateRejection(error)) throw new SlackDeliveryRejectedError(error);
+        if (index === 0 && source?.operationId && rejected) throw new SlackDeliveryRejectedError(error);
         throw error;
       }
+      endWrite?.("sent");
       if (index === 0) onSent?.();
-      if (source) this.visibleReplies.get(source.sessionId)?.(target);
+      if (source) this.replyWrites.get(source.sessionId)?.confirm(target, "posted", posting.postWeb.token);
     }
     return posts;
   }

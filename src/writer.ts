@@ -2,6 +2,7 @@ import type { MediumDeliveryTarget, OodaHostContext } from "@unblocklabs/ooda-sd
 import { raceAbort } from "@unblocklabs/ooda-sdk";
 import { formatSlackText } from "./mrkdwn.js";
 import { assertSlackAccount, beginSlackWrite, createSignalClient, isDefiniteCreateRejection, postSlack, recordSlackReceipt, withSlackRateLimit, writeSlack, type DeliverySource, type SlackOutboundIntent, type SlackPosting } from "./outbound.js";
+import type { WriteAttemptOutcome } from "./status.js";
 
 type CreateOutcome = "confirmed" | "rejected" | "uncertain";
 export type ReplyTargetClaim = { target: MediumDeliveryTarget; settle?: (outcome: CreateOutcome) => void };
@@ -19,7 +20,8 @@ export class ReplyWriter {
     private readonly snapshot: SlackPosting & { target: MediumDeliveryTarget },
     sessionId: string,
     private readonly claimThread: (target: MediumDeliveryTarget) => ReplyTargetClaim,
-    private readonly onVisibleWrite: () => void,
+    private readonly onVisibleWrite: (target: MediumDeliveryTarget) => void,
+    private readonly onBeginWrite?: (target: MediumDeliveryTarget) => (outcome: WriteAttemptOutcome) => void,
   ) {
     this.source = { sessionId };
     assertSlackAccount(snapshot.target, snapshot.cfg.accountId);
@@ -67,10 +69,16 @@ export class ReplyWriter {
     return { streamer, record: beginSlackWrite(this.host, this.source, target, "post", undefined, { hasText: true }) };
   }
 
+  beginWrite(): (outcome: WriteAttemptOutcome) => void {
+    return this.onBeginWrite?.(this.destination()) ?? (() => {});
+  }
+
   async post(text: string, operationId: string, signal: AbortSignal): Promise<string> {
     const source = this.source;
+    const target = this.destination();
+    const endWrite = this.onBeginWrite?.(target);
     const result = await this.writeClient.run(this.token, signal, (postWeb) =>
-      postSlack(this.host, { ...this.snapshot, postWeb, signal }, this.destination(), text, undefined, {
+      postSlack(this.host, { ...this.snapshot, postWeb, signal }, target, text, undefined, {
         sessionId: source.sessionId,
         operationId,
         // The HTTP response can arrive on either side of dispatch returning.
@@ -79,9 +87,12 @@ export class ReplyWriter {
           if (intent.runId === undefined) this.earlyCreates.set(operationId, intent);
         },
       }, undefined, signal)).catch((error: unknown) => {
-        this.settleCreate(isDefiniteCreateRejection(error) ? "rejected" : "uncertain");
+        const rejected = isDefiniteCreateRejection(error);
+        endWrite?.(rejected ? "noop" : "uncertain");
+        this.settleCreate(rejected ? "rejected" : "uncertain");
         throw error;
       });
+    endWrite?.("sent");
     this.confirmVisible();
     return result.ts!;
   }
@@ -114,7 +125,7 @@ export class ReplyWriter {
 
   confirmVisible(): void {
     this.settleCreate("confirmed");
-    this.onVisibleWrite();
+    this.onVisibleWrite(this.destination());
   }
 
   warn(error: unknown): void {

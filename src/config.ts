@@ -70,6 +70,11 @@ export interface SlackConfig {
   taskCardOutputMaxChars: number;
   taskCardBodyMaxChars: number;
   turnPresenceSec: number;
+  /** Native `assistant.threads.setStatus` indicator while a threaded turn runs. */
+  threadStatus: boolean;
+  threadStatusText: string;
+  threadStatusThrottleMs: number;
+  threadStatusTimeoutMs: number;
   downloadsDir: string;
   downloadMaxBytes: number;
   toolDownloadTimeoutMs: number;
@@ -189,6 +194,10 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     taskCardOutputMaxChars: number("taskCardOutputMaxChars", 320),
     taskCardBodyMaxChars: number("taskCardBodyMaxChars", 2800),
     turnPresenceSec: number("turnPresenceSec", 0, MAX_TIMER_MS / 1000, true),
+    threadStatus: boolean(raw.threadStatus) ?? true,
+    threadStatusText: string(raw.threadStatusText) ?? "is thinking...",
+    threadStatusThrottleMs: timer("threadStatusThrottleMs", 1500),
+    threadStatusTimeoutMs: timer("threadStatusTimeoutMs", 2000),
     downloadsDir: resolve(stateDir, expandHome(string(raw.downloadsDir) ?? "slack-downloads")),
     downloadMaxBytes: number("downloadMaxBytes", 25 * 1024 * 1024),
     toolDownloadTimeoutMs: timer("toolDownloadTimeoutMs", 30_000),

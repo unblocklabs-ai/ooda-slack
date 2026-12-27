@@ -18,7 +18,8 @@ import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig, type
 import { ambientSlackEvent } from "../dist/classify.js";
 import { SlackMessageSlot } from "../dist/slot.js";
 
-const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open", requireMention: false, allowSilentReply: false, labelSenders: false };
+// Fake servers and call-order assertions below enumerate exact API calls, so thread status tests opt in.
+const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open", requireMention: false, allowSilentReply: false, labelSenders: false, threadStatus: false };
 const stateDir = fileURLToPath(new URL("../dist/", import.meta.url));
 const event = (ts = "1725550000.000001", overrides: Record<string, unknown> = {}) => ({
   type: "message", channel: "C123", ts, user: "U123", text: "hello", ...overrides,
@@ -111,7 +112,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
       case "chat.delete":
         assert.ok(messages.delete(String(args.ts)), "cannot delete a missing message");
         return { ok: true, ts: args.ts };
-      case "reactions.add": case "reactions.remove": return { ok: true };
+      case "reactions.add": case "reactions.remove": case "assistant.threads.setStatus": return { ok: true };
       case "reactions.get": return { ok: true, message: { reactions: [{ name: "eyes" }] } };
       case "conversations.history": return { ok: true, messages: [{ text: "history" }] };
       case "conversations.replies": return { ok: true, messages: [{ text: "thread" }] };
@@ -4110,4 +4111,290 @@ test("subagent writes into their originating thread return a soft hint; other ta
   }
   const targets = f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.channel, args.thread_ts]);
   assert.deepEqual(targets.slice(0, 3), [["C123", "1.0"], ["COTHER", undefined], ["C123", "9.0"]], "the hint never changes delivery");
+});
+
+const STATUS = "assistant.threads.setStatus";
+
+function statusFixture(t: TestContext, settings: Record<string, unknown> = {}) {
+  const f = fixture(t, { threadStatus: true, streamEdits: false, ...settings });
+  const statusCalls = () => f.calls.filter(({ method }) => method === STATUS);
+  return Object.assign(f, { statusCalls, statuses: () => statusCalls().map(({ args }) => args.status) });
+}
+
+/** Lets settled status calls and their follow-ups run. */
+const settle = () => delay(10);
+
+test("thread status config defaults on, keeps presence off, and bounds the throttle", () => {
+  const defaults = normalizeSlackConfig({}, stateDir);
+  assert.deepEqual([defaults.threadStatus, defaults.threadStatusText, defaults.threadStatusThrottleMs, defaults.turnPresenceSec],
+    [true, "is thinking...", 1500, 0]);
+  assert.equal(normalizeSlackConfig({ threadStatusThrottleMs: 0 }, stateDir).threadStatusThrottleMs, 0);
+  for (const value of [-1, 0.5, MAX_TIMER_MS + 1]) {
+    assert.throws(() => normalizeSlackConfig({ threadStatusThrottleMs: value }, stateDir), /threadStatusThrottleMs/);
+  }
+});
+
+for (const [name, payload] of [
+  ["DM", event("1.0", { channel: "D123" })],
+  ["@mention", event("1.0", { type: "app_mention", text: "<@UBOT> hi" })],
+] as const) {
+  test(`a ${name} shows the status before dispatch with the bot token, and a visible reply needs no clear`, async (t) => {
+    const f = statusFixture(t, { requireMention: true, allowSilentReply: true, userToken: "xoxp-reads", threadStatusText: "is pondering..." });
+    f.controls.dispatch = async (input) => { await settle(); return done(input, "Answer"); };
+    await f.start();
+    await f.emit(payload);
+    await until(() => f.messages.size === 1);
+    await f.medium.stop();
+    assert.ok(f.log.indexOf(STATUS) < f.log.indexOf("dispatch"));
+    assert.deepEqual(f.statusCalls().map(({ args, token }) => [args, token]), [
+      [{ channel_id: payload.channel, thread_ts: "1.0", status: "is pondering..." }, config.botToken],
+    ]);
+    assert.deepEqual(f.warnings, []);
+  });
+}
+
+test("tool steps update the status with safe phrases, skipping nested, quiet and repeated steps", async (t) => {
+  const f = statusFixture(t, { threadStatusThrottleMs: 0 });
+  f.controls.dispatch = async (input) => {
+    const step = async (toolName: string, nested?: boolean) => {
+      input.onEvent?.({ type: "tool_start", toolCallId: toolName, toolName, args: { command: "secret-arg" }, nested });
+      await settle();
+    };
+    await settle();
+    for (const name of ["bash", "exec", "report_progress"]) await step(name);
+    await step("web_search", true);
+    for (const name of ["read", "secret_tool", "macos"]) await step(name);
+    return done(input, "Answer");
+  };
+  await f.start();
+  await f.emit();
+  await until(() => f.messages.size === 1);
+  await f.medium.stop();
+  assert.deepEqual(f.statuses(), ["is thinking...", "is running a command...", "is reading a file...", "is working...", "is using macOS..."]);
+  assert.doesNotMatch(JSON.stringify(f.statusCalls().map(({ args }) => args)), /secret/);
+});
+
+test("status updates are throttled with the latest winning, and an armed update is cancelled by the reply", async (t) => {
+  const f = statusFixture(t, { threadStatusThrottleMs: 60 });
+  const step = (input: DispatchAcceptedTurnInput, toolName: string) =>
+    input.onEvent?.({ type: "tool_start", toolCallId: toolName, toolName, args: {} });
+  f.controls.dispatch = async (input) => {
+    await settle();
+    for (const name of ["bash", "read", "edit", "grep"]) step(input, name);
+    await until(() => f.statusCalls().length === 3);
+    step(input, "web_search");
+    await f.tool("message", { action: "send", text: "Mid-turn" }, input);
+    step(input, "bash");
+    await delay(80);
+    return done(input, "Answer");
+  };
+  await f.start();
+  await f.emit();
+  await until(() => f.messages.size === 2);
+  await f.medium.stop();
+  assert.deepEqual(f.statuses(), ["is thinking...", "is running a command...", "is searching files..."]);
+  const [, first, second] = f.statusCalls();
+  assert.ok(second.at - first.at >= 55, `updates were ${second.at - first.at}ms apart`);
+});
+
+test("NO_REPLY, ingress denial and a failed error notice each clear the status", async (t) => {
+  const f = statusFixture(t);
+  await f.start();
+  const ends: [string, () => Promise<Partial<RunnerTurnResult>>][] = [
+    ["1.0", async () => ({ text: "NO_REPLY" })],
+    ["2.0", async () => { throw Object.assign(new Error("Ingress denied"), { code: "INGRESS_DENIED" }); }],
+    ["3.0", async () => { throw new Error("dispatch failed"); }],
+  ];
+  f.controls.slack = async (method) => {
+    if (method === "chat.postMessage") throw slackPlatformError("channel_not_found");
+    return undefined;
+  };
+  for (const [ts, end] of ends) {
+    f.controls.dispatch = async (input) => ({ ...done(input), ...await end() });
+    const from = f.statusCalls().length;
+    await f.emit(event(ts));
+    await until(() => f.statusCalls().length === from + 2);
+    assert.deepEqual(f.statusCalls().slice(from).map(({ args }) => [args.thread_ts, args.status]), [[ts, "is thinking..."], [ts, ""]]);
+  }
+});
+
+test("a delivered error notice clears the status without an extra call", async (t) => {
+  const f = statusFixture(t);
+  f.controls.dispatch = async () => { await settle(); throw new Error("dispatch failed"); };
+  await f.start();
+  await f.emit();
+  await until(() => f.messages.size === 1);
+  await f.medium.stop();
+  assert.deepEqual(f.statuses(), ["is thinking..."]);
+});
+
+for (const text of ["NO_REPLY", "Answer"]) {
+  test(`an in-flight status settles before the clear when the turn ends with ${text}`, async (t) => {
+    const f = statusFixture(t, { threadStatusThrottleMs: 0 });
+    const inFlight = gate();
+    const order: string[] = [];
+    f.controls.slack = async (method, { status }) => {
+      if (method !== STATUS) return undefined;
+      order.push(`send:${status}`);
+      if (status) await inFlight.promise;
+      order.push(`done:${status}`);
+      return { ok: true };
+    };
+    f.controls.dispatch = async (input) => {
+      input.onEvent?.({ type: "tool_start", toolCallId: "a", toolName: "bash", args: {} });
+      return done(input, text);
+    };
+    await f.start();
+    try {
+      await f.emit();
+      await until(() => f.dispatches.length === 1 && (text === "NO_REPLY" || f.messages.size === 1));
+      await settle();
+      assert.deepEqual(order, ["send:is thinking..."], "the clear must wait, and the queued tool step must be dropped");
+    } finally {
+      inFlight.resolve();
+    }
+    await until(() => order.length === 4);
+    await f.medium.stop();
+    assert.deepEqual(order, ["send:is thinking...", "done:is thinking...", "send:", "done:"]);
+  });
+}
+
+test("a stalled status call neither blocks shutdown for long nor skips the final clear", async (t) => {
+  const f = statusFixture(t);
+  const turn = gate();
+  f.controls.slack = (method, { status }) => method === STATUS && status ? new Promise(() => {}) : Promise.resolve(undefined);
+  f.controls.dispatch = async (input) => { await turn.promise; return done(input, "NO_REPLY"); };
+  await f.start();
+  await f.emit();
+  await until(() => f.dispatches.length === 1);
+  const startedAt = Date.now();
+  const stopped = f.medium.stop();
+  turn.resolve();
+  await stopped;
+  assert.ok(Date.now() - startedAt < 1000);
+  assert.deepEqual(f.statuses(), ["is thinking...", ""]);
+});
+
+test("editing an older message or replying outside the thread does not count as clearing the status", async (t) => {
+  const f = statusFixture(t);
+  f.messages.set("old", "old");
+  f.controls.dispatch = async (input) => {
+    await settle();
+    await f.tool("message", { action: "edit", ts: "old", text: "edited" }, input);
+    await f.tool("message", { action: "send", channel: "C999", text: "elsewhere" }, input);
+    return done(input, "NO_REPLY");
+  };
+  await f.start();
+  await f.emit();
+  await until(() => f.statusCalls().length === 2);
+  assert.deepEqual(f.statuses(), ["is thinking...", ""]);
+  assert.deepEqual([f.messages.get("old"), f.messages.size], ["edited", 2]);
+});
+
+test("a reply posted with the user token is followed by an explicit clear from the bot", async (t) => {
+  const f = statusFixture(t, { userToken: "xoxp-writes", userTokenReadOnly: false });
+  f.controls.dispatch = async (input) => { await settle(); return done(input, "Answer"); };
+  await f.start();
+  await f.emit();
+  await until(() => f.statusCalls().length === 2);
+  assert.deepEqual(f.statusCalls().map(({ args, token }) => [args.status, token]), [["is thinking...", config.botToken], ["", config.botToken]]);
+});
+
+test("no status on unmentioned silent-candidate turns, top-level replies, or when disabled", async (t) => {
+  for (const [settings, payload] of [
+    [{ allowSilentReply: true }, event("1.1", { thread_ts: "1.0" })],
+    [{ replyToMode: "off" }, event("1.0", { channel: "D123" })],
+    [{ threadStatus: false }, event("1.0", { channel: "D123" })],
+  ] as const) {
+    await t.test(JSON.stringify(settings), async (t) => {
+      const f = statusFixture(t, { ...settings, threadStatusThrottleMs: 0 });
+      f.controls.dispatch = async (input) => {
+        input.onEvent?.({ type: "tool_start", toolCallId: "a", toolName: "bash", args: {} });
+        await settle();
+        return done(input, "NO_REPLY");
+      };
+      await f.start();
+      await f.emit(payload);
+      await until(() => f.dispatches.length === 1);
+      await f.medium.stop();
+      assert.deepEqual(f.statuses(), []);
+    });
+  }
+});
+
+test("recovered turns follow the same silent-candidate rule", async (t) => {
+  const f = statusFixture(t);
+  f.host.listPendingIngress = () => [true, false].map((allowSilentReply, index) => ({
+    seq: index, prompt: "hi", sessionKey: `s${index}`, conversationId: "conversation", sessionId: `session:s${index}`, eventId: `queued-${index}`,
+    principal: { medium: "slack", accountId: "default", chatType: "channel", userId: "U123", channelId: "C123", threadId: `${index}.0`, messageId: `${index}.1` },
+    recoveryMeta: { cleanUserText: "hi", allowSilentReply }, occurredAt: 0,
+  }));
+  f.controls.dispatch = async (input) => { await settle(); return done(input, "Answer"); };
+  await f.medium.start();
+  await until(() => f.messages.size === 2);
+  assert.deepEqual(f.statusCalls().map(({ args }) => args.thread_ts), ["1.0"]);
+});
+
+test("a permanent status error disables the bot token without failing turns, until botToken changes", async (t) => {
+  const f = statusFixture(t);
+  f.controls.slack = async (method) => {
+    if (method === STATUS && f.calls.at(-1)?.token === config.botToken) throw slackPlatformError("missing_scope");
+    return undefined;
+  };
+  f.controls.dispatch = async (input) => { await settle(); return done(input, "Answer"); };
+  const turn = async (ts: string) => {
+    const from = f.messages.size;
+    await f.emit(event(ts));
+    await until(() => f.messages.size === from + 1);
+  };
+  await f.start();
+  await turn("1.0");
+  await turn("2.0");
+  assert.deepEqual(f.statusCalls().map(({ args }) => args.thread_ts), ["1.0"]);
+  assert.equal(f.warnings.filter((text) => text.includes("thread status is unavailable")).length, 1);
+  await f.reload({ botToken: "xoxb-rotated" });
+  await turn("3.0");
+  assert.deepEqual(f.statusCalls().map(({ args, token }) => [args.thread_ts, token]), [["1.0", config.botToken], ["3.0", "xoxb-rotated"]]);
+});
+
+test("buffered native stream deltas below streamBufferSize do not freeze subsequent tool status updates", async (t) => {
+  const f = statusFixture(t, { threadStatusThrottleMs: 0, streamEdits: true, nativeStreaming: true, streamBufferSize: 50 });
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream" || method === "chat.appendStream" || method === "chat.stopStream") return { ok: true, ts: "stream-ts" };
+  };
+  f.controls.dispatch = async (input) => {
+    await until(() => f.statusCalls().length === 1);
+    input.onEvent?.({ type: "delta", text: "Checking..." });
+    await settle();
+    // Buffered below streamBufferSize (50): no chat.startStream sent yet, so tool updates must continue!
+    assert.equal(f.calls.some(({ method }) => method === "chat.startStream"), false);
+    input.onEvent?.({ type: "tool_start", toolCallId: "t1", toolName: "bash", args: {} });
+    await until(() => f.statusCalls().length === 2);
+    await settle();
+    return done(input, "Checking... All done with the full response text that exceeds buffer size!");
+  };
+  await f.start();
+  await f.emit();
+  await until(() => f.calls.some(({ method }) => method === "chat.stopStream"));
+  assert.deepEqual(f.statuses(), ["is thinking...", "is running a command..."]);
+});
+
+test("enabling user-token writes mid-turn triggers an explicit bot clear for in-thread tool sends", async (t) => {
+  const f = statusFixture(t, { userToken: "xoxp-writes", userTokenReadOnly: true });
+  f.controls.dispatch = async (input) => {
+    await until(() => f.statusCalls().length === 1);
+    await f.reload({ userToken: "xoxp-writes", userTokenReadOnly: false });
+    await f.tool("message", { action: "send", text: "User-posted update" }, undefined, {
+      sessionId: input.sessionId,
+      principal: input.principal,
+    });
+    return done(input, "NO_REPLY");
+  };
+  await f.start();
+  await f.emit();
+  await until(() => f.statusCalls().length === 2);
+  assert.deepEqual(f.statusCalls().map(({ args, token }) => [args.status, token]), [
+    ["is thinking...", config.botToken],
+    ["", config.botToken],
+  ]);
 });
