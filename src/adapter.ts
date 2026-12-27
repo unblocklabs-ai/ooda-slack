@@ -17,7 +17,8 @@ import { SlackReply } from "./reply.js";
 import { ReplyWriter, type ReplyTargetClaim } from "./writer.js";
 
 const PRESENCE_NUDGE = "[System: Still working — post a brief progress update for the user in Slack if helpful.]";
-const SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. If this message is not for you and needs no response, reply with exactly NO_REPLY and nothing else.]";
+const LEGACY_SILENT_REPLY_HINT = "[Slack: You were not @mentioned directly. Reply NO_REPLY unless you have something genuinely useful to add.]";
+type Addressing = { mentioned: boolean; selfMention?: string; allowSilentReply: boolean };
 const STALE_DM_ERRORS = new Set(["channel_not_found", "not_in_channel", "is_archived"]);
 const PERMANENT_PARTICIPATION_ERRORS = new Set([
   "missing_scope", "channel_not_found", "thread_not_found", "not_in_channel", "is_archived",
@@ -47,9 +48,13 @@ function messageSenderLabel(
   info: Awaited<UserLookup>,
   botName?: string,
   botId?: string,
+  selfBot?: { userId: string; botId?: string },
 ): string | undefined {
-  return [info?.displayName, info?.realName, info?.name, botName]
-    .find((value) => value?.trim())?.replace(/\s+/g, " ").trim() ?? user ?? botId;
+  const userId = user ?? (botId && selfBot?.botId && botId === selfBot.botId ? selfBot.userId : undefined);
+  const name = [info?.displayName, info?.realName, info?.name, botName]
+    .find((value) => value?.trim())?.replace(/\s+/g, " ").trim();
+  if (name && userId && name !== userId) return `${name} (${userId})`;
+  return name ?? userId ?? botId;
 }
 
 function threadCacheKey(channelId: string, threadTs: string): string {
@@ -358,18 +363,21 @@ export class SlackAdapter implements OodaMedium {
       };
       const text = [cleanUserText, ...notes].filter(Boolean).join("\n");
       const labeled = userName ? `From: ${userName} (${principal.userId})\n${text}` : text;
-      const prompt = [history, labeled, allowSilentReply ? SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
+      const hostHandlesAddressing = (this.host.sdkMinorVersion ?? 0) >= 13;
+      const prompt = [history, labeled, !hostHandlesAddressing && allowSilentReply ? LEGACY_SILENT_REPLY_HINT : undefined].filter(Boolean).join("\n\n");
+      const addressing: Addressing = { mentioned: inbound.mentioned, selfMention: `<@${bot.userId}>`, allowSilentReply };
       const occurredAt = Number(event.ts) * 1000;
       let receipt: ReturnType<OodaHostContext["commitIngress"]>;
       try {
         receipt = this.host.commitIngress({
           eventKey, sessionKey, prompt, displayText: cleanUserText,
           images, attachments, principal, occurredAt: Number.isFinite(occurredAt) ? Math.floor(occurredAt) : undefined,
+          addressing,
           recoveryMeta: {
             cleanUserText, firstReplyOnly, allowSilentReply, accountId: cfg.accountId, threadId: principal.threadId,
             channelId: principal.channelId, messageId: principal.messageId,
           },
-        });
+        } as Parameters<OodaHostContext["commitIngress"]>[0] & { addressing: Addressing });
       } catch (err) {
         if (!isIngressDeniedError(err)) throw err;
         // A permission denial is terminal: Slack retries would be denied again.
@@ -591,7 +599,7 @@ export class SlackAdapter implements OodaMedium {
       const info = user && !signal.aborted
         ? await raceAbort(this.lookupUser(cfg, user), signal).catch(() => null)
         : null;
-      const label = messageSenderLabel(user, info, botName, botId);
+      const label = messageSenderLabel(user, info, botName, botId, this.bot);
       return label ? `${label}: ${body}` : body;
     }));
     const history = lines.join("\n").replace(/<(\/?slack_thread_history)>/g, "&lt;$1&gt;");

@@ -162,7 +162,7 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     ackReaction: string(raw.ackReaction)?.replace(/^:|:$/g, "") || undefined,
     formatMrkdwn: boolean(raw.formatMrkdwn) ?? true,
     allowBots: boolean(raw.allowBots) ?? false,
-    labelSenders: boolean(raw.labelSenders) ?? false,
+    labelSenders: boolean(raw.labelSenders) ?? true,
     nameCacheMax: number("nameCacheMax", 1000),
     userLookupCacheMs: number("userLookupCacheMs", 300_000),
     threadParticipationCacheMs: number("threadParticipationCacheMs", 60_000),

@@ -15,9 +15,10 @@ import type {
   OodaMedium, OodaTool, PendingIngressDispatch, RunnerTurnResult, SessionRecord, SignalInput, ToolCallContext, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { classifySlackEvent, markdownToSlack, normalizeSlackConfig, type SlackDirectory } from "@unblocklabs/ooda-slack";
+import { ambientSlackEvent } from "../dist/classify.js";
 import { SlackMessageSlot } from "../dist/slot.js";
 
-const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open", requireMention: false, allowSilentReply: false };
+const config = { appToken: "xapp-fixture", botToken: "xoxb-fixture", dmPolicy: "open", groupPolicy: "open", requireMention: false, allowSilentReply: false, labelSenders: false };
 const stateDir = fileURLToPath(new URL("../dist/", import.meta.url));
 const event = (ts = "1725550000.000001", overrides: Record<string, unknown> = {}) => ({
   type: "message", channel: "C123", ts, user: "U123", text: "hello", ...overrides,
@@ -55,7 +56,7 @@ async function slackServer(t: TestContext, listener: RequestListener): Promise<U
   return new URL(`http://127.0.0.1:${address.port}/api/`);
 }
 
-function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCapabilities = false, slackApiUrl?: URL) {
+function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCapabilities = false, slackApiUrl?: URL, sdkMinorVersion = 13) {
   const log: string[] = [];
   const warnings: string[] = [];
   const committed = new Map<string, IngestMessageInput>();
@@ -140,7 +141,7 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
     });
   const host: OodaHostContext = {
     agentId: "agent", agentName: "Agent", workspace: stateDir, stateDir, timezone: "UTC", sdkApiVersion: 1,
-    sdkMinorVersion: withCapabilities ? 4 : 3,
+    sdkMinorVersion,
     ...{
       agent: "agent", configPath: "", capability: missing, registerRpc: missing,
       registerCapability: (name: string, value: unknown) => { capabilities.set(name, value); },
@@ -366,14 +367,14 @@ test("SDK 1.3 host without capability registration commits before ACK and dedupe
   f.emit(event(undefined, { type: "app_mention", text: "<@UBOT> hello" }));
   await until(() => f.log.filter((e) => e === "ack").length === 2);
   assert.deepEqual(f.log.filter((entry) => entry !== "users.info"), ["commit", "ack", "dispatch", "duplicate", "ack"]);
-  assert.equal(f.dispatches[0].prompt, "hello");
-  assert.equal(f.dispatches[0].cleanUserText, "hello");
+  assert.equal(f.dispatches[0].prompt, "<@UBOT> hello");
+  assert.equal(f.dispatches[0].cleanUserText, "<@UBOT> hello");
   assert.equal(f.dispatches[0].sessionKey, "slack:channel:C123:thread:1725550000.000001");
   assert.equal(f.dispatches[0].principal.accountId, "default");
   assert.equal(f.dispatches[0].ingressEventId, f.receipts.get("slack:default:C123:1725550000.000001"));
   assert.deepEqual(f.committed.get("slack:default:C123:1725550000.000001")?.recoveryMeta, {
     firstReplyOnly: false, allowSilentReply: false, accountId: "default", channelId: "C123",
-    threadId: "1725550000.000001", messageId: "1725550000.000001", cleanUserText: "hello",
+    threadId: "1725550000.000001", messageId: "1725550000.000001", cleanUserText: "<@UBOT> hello",
   });
 });
 
@@ -934,7 +935,7 @@ test("allowlists and mention gates filter before commit; reload permits other bo
   await until(() => f.dispatches.length === 2);
   assert.equal(f.committed.size, 2);
   assert.equal(f.dispatches[0].principal.isBot, true);
-  assert.equal(f.dispatches[0].prompt, "hi");
+  assert.equal(f.dispatches[0].prompt, "<@UBOT> hi");
   assert.equal(f.dispatches[1].principal.chatType, "direct");
   assert.equal(f.connects, 1);
 });
@@ -3355,13 +3356,13 @@ test("an untagged follow-up waits for its tagged root to finish enrichment and c
     enrichRoot.resolve();
   }
   await f.medium.stop();
-  assert.deepEqual([...f.committed.values()].map(({ displayText }) => displayText), ["start thread", "untagged follow-up"]);
+  assert.deepEqual([...f.committed.values()].map(({ displayText }) => displayText), ["<@UBOT> start thread", "untagged follow-up"]);
   assert.equal(f.log.filter((entry) => entry === "ack").length, 2);
   assert.equal(f.dispatches.length, 2);
   assert.equal(f.dispatches[1].sessionId, f.dispatches[0].sessionId);
 });
 
-test("late thread join keeps history and bot mentions out of clean user text", async (t) => {
+test("late thread join keeps history out of clean user text while preserving @mentions verbatim", async (t) => {
   const f = fixture(t, { requireMention: true, initialHistoryLimit: 5, labelSenders: true });
   f.controls.slack = async (method) => {
     if (method !== "conversations.replies") return;
@@ -3379,11 +3380,11 @@ test("late thread join keeps history and bot mentions out of clean user text", a
     { channel: "C123", ts: "1.0", limit: 7 },
   ]);
   assert.deepEqual(f.dispatches.map(({ prompt }) => prompt), [
-    "<slack_thread_history>\nAvery Lee: message 2\nAvery Lee: message 3\nAvery Lee: message 4\nAvery Lee: message 5\nAvery Lee: message 6\n</slack_thread_history>\n\nFrom: Avery Lee (U123)\njoin us",
+    "<slack_thread_history>\nAvery Lee (U123): message 2\nAvery Lee (U123): message 3\nAvery Lee (U123): message 4\nAvery Lee (U123): message 5\nAvery Lee (U123): message 6\n</slack_thread_history>\n\nFrom: Avery Lee (U123)\n<@UBOT> join us",
     "From: Avery Lee (U123)\nnext turn",
   ]);
-  assert.deepEqual([...f.committed.values()].map(({ displayText }) => displayText), ["join us", "next turn"]);
-  assert.deepEqual(f.dispatches.map(({ cleanUserText }) => cleanUserText), ["join us", "next turn"]);
+  assert.deepEqual([...f.committed.values()].map(({ displayText }) => displayText), ["<@UBOT> join us", "next turn"]);
+  assert.deepEqual(f.dispatches.map(({ cleanUserText }) => cleanUserText), ["<@UBOT> join us", "next turn"]);
 });
 
 test("a channel can opt into thread history and a timed-out fetch still commits the join", async (t) => {
@@ -3433,6 +3434,8 @@ test("participating thread wakes without re-tagging and NO_REPLY stays completel
   await until(() => f.messages.size === 1);
   assert.equal(f.dispatches.length, 1);
   assert.doesNotMatch(f.dispatches[0].prompt, /NO_REPLY/);
+  assert.deepEqual((f.committed.get("slack:default:C123:10.2") as { addressing?: unknown })?.addressing,
+    { mentioned: true, selfMention: "<@UBOT>", allowSilentReply: false });
   // 3. Untagged follow-up in that thread wakes automatically and suppresses NO_REPLY without posting a draft
   const chatWrites = () => f.calls.filter(({ method }) => method.startsWith("chat.")).length;
   for (const [index, form] of ["plain", "wrapped"].entries()) {
@@ -3440,7 +3443,9 @@ test("participating thread wakes without re-tagging and NO_REPLY stays completel
     const ts = `10.${3 + index}`;
     await f.emit(event(ts, { thread_ts: "10.2", text: `ignore this banter (${form})` }));
     await until(() => f.calls.some(({ method, args }) => method === "reactions.remove" && args.timestamp === ts));
-    assert.match(f.dispatches[1 + index].prompt, /NO_REPLY/);
+    assert.doesNotMatch(f.dispatches[1 + index].prompt, /\[Slack:.*NO_REPLY/);
+    assert.deepEqual((f.committed.get(`slack:default:C123:${ts}`) as { addressing?: unknown })?.addressing,
+      { mentioned: false, selfMention: "<@UBOT>", allowSilentReply: true });
     assert.equal(chatWrites(), writesBefore, `${form} NO_REPLY must not flash a draft`);
   }
   // 4. Disabling wakeOnParticipatingThread requires mention again
@@ -3457,21 +3462,22 @@ test("observeAmbient.channels rejects malformed values instead of silently widen
   }
 });
 
-test("a bare @mention inside a thread wakes the bot with thread history instead of dropping the message", async (t) => {
+test("a bare @mention wakes the bot both at top level and inside a thread without synthetic placeholder text", async (t) => {
   const f = fixture(t, { requireMention: true, initialHistoryLimit: 10 });
   f.controls.slack = async (method) => {
     if (method === "conversations.replies") {
-      return { ok: true, messages: [{ ts: "1.0", user: "U_FRED", text: "Hey Bill, please run this task" }, { ts: "2.0", user: "U123", text: "<@UBOT>" }] };
+      return { ok: true, messages: [{ ts: "9.0", user: "U_FRED", text: "Hey Bill, please run this task" }, { ts: "9.1", user: "U123", text: "<@UBOT>" }] };
     }
   };
   await f.start();
   await f.emit(event("1.0", { text: "<@UBOT>" }));
-  assert.equal(f.dispatches.length, 0, "a bare top-level @mention with no thread context is still ignored");
-  await f.emit(event("2.0", { thread_ts: "1.0", text: "<@UBOT>" }));
-  await until(() => f.dispatches.length === 1);
+  await f.emit(event("9.1", { thread_ts: "9.0", text: "<@UBOT>" }));
+  await until(() => f.dispatches.length === 2);
   await f.medium.stop();
-  assert.match(f.dispatches[0].prompt, /<slack_thread_history>[\s\S]*Hey Bill, please run this task/);
-  assert.match(f.dispatches[0].prompt, /\[Mentioned in thread\]/);
+  assert.equal(f.dispatches[0].prompt, "<@UBOT>");
+  assert.match(f.dispatches[1].prompt, /<slack_thread_history>[\s\S]*Hey Bill, please run this task/);
+  assert.match(f.dispatches[1].prompt, /<@UBOT>/);
+  assert.doesNotMatch(f.dispatches[1].prompt, /\[Mentioned in thread\]/);
 });
 
 test("proactive bot-started thread wakes without mention, creates session, and labels bot messages in history", async (t) => {
@@ -3510,8 +3516,26 @@ test("proactive bot-started thread wakes without mention, creates session, and l
   ]);
   assert.match(
     f.dispatches[0].prompt,
-    /^<slack_thread_history>\nHelper Bot: Daily digest is ready\nRelease Bot: v1\.2 deployed\n<\/slack_thread_history>\n\nFrom: Avery Lee \(U123\)\nlooks good\n\n\[Slack:.*NO_REPLY/,
+    /^<slack_thread_history>\nHelper Bot \(UBOT\): Daily digest is ready\nRelease Bot: v1\.2 deployed\n<\/slack_thread_history>\n\nFrom: Avery Lee \(U123\)\nlooks good$/,
   );
+  assert.deepEqual((f.committed.get("slack:default:C123:2.0") as { addressing?: unknown })?.addressing,
+    { mentioned: false, selfMention: "<@UBOT>", allowSilentReply: true });
+  // Defaults match slack-labels (`labelSenders: true`), `<@UBOT|Bill>` counts as a mention for both routing and ambient exclusion,
+  // and unterminated `<@UBOT|` does not falsely match.
+  const defaults = normalizeSlackConfig({ appToken: "xapp-1", botToken: "xoxb-1", groupPolicy: "open", observeAmbient: { enabled: true } }, stateDir);
+  assert.equal(defaults.labelSenders, true);
+  assert.equal(classifySlackEvent(event("3.0", { text: "<@UBOT|Bill> check this" }), defaults, "UBOT")?.mentioned, true);
+  assert.equal(ambientSlackEvent(event("3.0", { text: "<@UBOT|Bill> check this" }), defaults, "UBOT"), null);
+  assert.equal(classifySlackEvent(event("3.1", { text: "<@UBOT|unterminated" }), defaults, "UBOT"), null);
+});
+
+test("pre-1.13 host retains the legacy NO_REPLY hint on unmentioned shared turns", async (t) => {
+  const legacy = fixture(t, { requireMention: false, allowSilentReply: true }, false, undefined, 12);
+  await legacy.start();
+  await legacy.emit(event("3.2", { text: "side chatter" }));
+  await until(() => legacy.dispatches.length === 1);
+  await legacy.medium.stop();
+  assert.match(legacy.dispatches[0].prompt, /\[Slack: You were not @mentioned directly\. Reply NO_REPLY/);
 });
 
 test("proactive bot reply in another user's thread wakes via outbound tracker and reuses replies fallback without duplicate fetches", async (t) => {
@@ -3557,7 +3581,7 @@ test("proactive bot reply in another user's thread wakes via outbound tracker an
   assert.equal(f.dispatches[1].sessionKey, "slack:channel:C123:thread:20.0");
   assert.equal(
     f.dispatches[1].prompt,
-    "<slack_thread_history>\nAvery Lee: anyone here?\nHelper Bot: proactive alert\n</slack_thread_history>\n\nFrom: Avery Lee (U123)\nthanks!",
+    "<slack_thread_history>\nAvery Lee (UOTHER): anyone here?\nHelper Bot (UBOT): proactive alert\n</slack_thread_history>\n\nFrom: Avery Lee (U123)\nthanks!",
   );
   assert.equal(f.dispatches[2].prompt, "From: Avery Lee (U123)\none more thing");
 });
@@ -3621,7 +3645,7 @@ test("wakeOnParticipatingThread: false drops unmentioned replies even on bot-sta
   await f.emit(event("40.2", { thread_ts: root.messageId, parent_user_id: "UBOT", text: "<@UBOT> explicit mention" }));
   await f.medium.stop();
   assert.equal(f.dispatches.length, 1);
-  assert.equal(f.dispatches[0].prompt, "explicit mention");
+  assert.equal(f.dispatches[0].prompt, "<@UBOT> explicit mention");
 });
 
 type PlanTaskJson = { task_id: string; title: string; status: string; details?: unknown; output?: unknown };

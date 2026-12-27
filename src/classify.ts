@@ -83,13 +83,34 @@ function slackOrigin(event: SlackInboundEvent, cfg: SlackConfig, botUserId: stri
   return { userId, chatType, rule, defaults, isBot, allowBots, policy };
 }
 
+/** Matches complete `<@UBOT>` or Slack's labeled `<@UBOT|Name>` mention tokens. */
+function mentionsBot(text: string | undefined, botUserId: string): boolean {
+  if (!text || !botUserId) return false;
+  const prefix = `<@${botUserId}`;
+  let from = 0;
+  while ((from = text.indexOf(prefix, from)) !== -1) {
+    const after = from + prefix.length;
+    const next = text[after];
+    if (next === ">") return true;
+    if (next === "|") {
+      const close = text.indexOf(">", after + 1);
+      if (close !== -1) {
+        const label = text.slice(after + 1, close);
+        if (!label.includes("<") && !label.includes("\n")) return true;
+      }
+    }
+    from = after;
+  }
+  return false;
+}
+
 /**
  * A message the bot may hear but was not asked to act on. Observation is not command: the opted-in
  * channel list replaces the turn allowlists, but DMs (always addressed) and @mentions never qualify.
  */
 export function ambientSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botUserId: string, botId?: string) {
   const { enabled, channels } = cfg.observeAmbient;
-  if (!enabled || event.type !== "message" || event.text?.includes(`<@${botUserId}>`)) return null;
+  if (!enabled || event.type !== "message" || mentionsBot(event.text, botUserId)) return null;
   if (channels.length && !channels.includes(event.channel)) return null;
   const origin = slackOrigin(event, cfg, botUserId, botId);
   if (!origin || origin.chatType === "direct") return null;
@@ -107,9 +128,8 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
     && (chatType === "direct" || cfg.allowFrom.length) ? cfg.allowFrom : undefined);
   if (allowFrom && !allows(allowFrom, userId)) return null;
 
-  const mention = `<@${botUserId}>`;
   const text = event.text ?? "";
-  const mentioned = event.type === "app_mention" || text.includes(mention);
+  const mentioned = event.type === "app_mention" || mentionsBot(text, botUserId);
   const mode: ReplyToMode = rule?.replyToMode ?? defaults?.replyToMode ?? cfg.replyToModeByChatType[chatType] ?? cfg.replyToMode;
   const threadId = event.thread_ts || (mode === "off" ? undefined : event.ts);
   const sessionKey = slackSessionKey(chatType, event.channel, threadId);
@@ -121,8 +141,7 @@ export function routeSlackEvent(event: SlackInboundEvent, cfg: SlackConfig, botU
   const requiresParticipatingThread = requireMention && !mentioned;
   if (requiresParticipatingThread && (!event.thread_ts || !wakeOnParticipatingThread)) return null;
 
-  const stripped = text.replaceAll(` ${mention} `, " ").replaceAll(mention, "").trim();
-  const prompt = stripped || (mentioned && event.thread_ts ? "[Mentioned in thread]" : "");
+  const prompt = text.trim();
   if (!prompt && !event.files?.length) return null;
 
   const allowSilentReply = chatType === "direct"
