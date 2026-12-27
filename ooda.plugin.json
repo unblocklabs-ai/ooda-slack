@@ -3,5 +3,9 @@
   "name": "OODA Slack Medium",
   "version": "0.1.5",
   "sdkApiVersion": 1,
-  "entry": "./dist/index.js"
+  "entry": "./dist/index.js",
+  "capability": {
+    "title": "Slack",
+    "summary": "Send messages, reply in threads, upload files, add reactions, and read Slack channel/thread history or workspace info via the message tool."
+  }
 }
