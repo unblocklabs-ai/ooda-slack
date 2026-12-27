@@ -5,9 +5,11 @@ import { ErrorCode, WebClient, type ChatPostMessageArguments, type WebAPICallRes
 import type { MediumDeliveryTarget, OodaHostContext } from "@unblocklabs/ooda-sdk";
 import { raceAbort } from "@unblocklabs/ooda-sdk";
 import type { SlackConfig } from "./config.js";
+import { markdownToSlack } from "./mrkdwn.js";
 
 export type SlackBlocks = Extract<ChatPostMessageArguments, { blocks: unknown }>["blocks"];
 export const MAX_TEXT = 3900;
+export const MAX_MARKDOWN_TEXT = 12_000;
 
 export function splitSlackText(text: string): string[] {
   const chunks: string[] = [];
@@ -41,6 +43,13 @@ export function slackBlocks(value: unknown): SlackBlocks {
   return value;
 }
 
+/** Slack rejects `markdown_text` alongside `text`/`blocks` or above 12,000 chars. Block Kit fallbacks, oversized edits, and the raw opt-out stay `text`. */
+export function slackBody(text: string, blocks: SlackBlocks | undefined, formatMrkdwn: boolean) {
+  if (!formatMrkdwn || blocks) return { text, blocks };
+  if (text.length > MAX_MARKDOWN_TEXT) return { text: markdownToSlack(text), blocks: undefined };
+  return { markdown_text: text };
+}
+
 export function slackError(error: unknown): string | undefined {
   if (error instanceof SlackPostUncertainError) return slackError(error.cause);
   if (typeof error === "object" && error && "data" in error && typeof error.data === "object" && error.data
@@ -56,7 +65,8 @@ const CREATE_REJECTIONS = new Set([
   "invalid_auth", "not_authed", "token_revoked", "not_in_channel", "is_archived", "restricted_action",
   "missing_recipient_team_id", "missing_recipient_user_id", "team_not_found", "user_not_found",
   "method_not_supported_for_channel_type", "channel_type_not_supported", "enterprise_is_restricted",
-  "invalid_blocks", "invalid_blocks_format", "msg_too_long", "no_text",
+  "invalid_blocks", "invalid_blocks_format", "msg_blocks_too_long", "markdown_text_conflict", "block_mismatch",
+  "msg_too_long", "no_text",
   "thread_not_found", "account_inactive", "message_limit_exceeded", "cannot_reply_to_message",
 ]);
 const LOST_MESSAGE_CODES = new Set(["cant_update_message", "message_not_found", "edit_window_closed"]);
@@ -226,7 +236,7 @@ export type SlackPosting = {
 export async function postSlack(host: OodaHostContext, { postWeb, cfg, signal, onPosted }: SlackPosting, target: MediumDeliveryTarget,
   text: string, blocks?: SlackBlocks, source?: DeliverySource, maxWaitMs = cfg.rateLimitMaxWaitMs, requestSignal?: AbortSignal) {
   const response = await writeSlack(host, source, target, "post", () => withSlackRateLimit(() => postWeb.chat.postMessage({
-    channel: target.channelId, thread_ts: target.threadId ?? undefined, text, blocks,
+    channel: target.channelId, thread_ts: target.threadId ?? undefined, ...slackBody(text, blocks, cfg.formatMrkdwn),
   }), maxWaitMs, cfg.rateLimitMaxAttempts, signal, requestSignal), undefined, undefined, { hasText: Boolean(text.trim()) });
   const threadTs = target.threadId ?? response.ts;
   if (threadTs) onPosted?.(target.channelId, threadTs);

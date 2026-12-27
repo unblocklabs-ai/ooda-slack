@@ -198,7 +198,7 @@ export class SlackReply {
   }
 
   private async render(text: string, signal: AbortSignal, final = false, knownTs?: string): Promise<string | undefined> {
-    const chunks = splitSlackText(this.writer.format(text));
+    const chunks = splitSlackText(text);
     let firstTs: string | undefined;
     for (const [i, chunk] of chunks.entries()) {
       if (final) signal.throwIfAborted();

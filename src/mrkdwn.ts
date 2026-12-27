@@ -36,7 +36,3 @@ export function markdownToSlack(text: string): string {
   }
   return result + (fence ? text.slice(offset) : formatProse(text.slice(offset)));
 }
-
-export function formatSlackText(text: string, enabled: boolean): string {
-  return enabled ? markdownToSlack(text) : text;
-}

@@ -6,6 +6,7 @@ import type { SlackAdapter } from "./adapter.js";
 import type { SlackFile } from "./classify.js";
 import { expandHome } from "./config.js";
 import { downloadSlackFile } from "./files.js";
+import { markdownToSlack } from "./mrkdwn.js";
 import { parseSlackAddress, slackBlocks, withTimeoutSignal, type SlackBlocks } from "./outbound.js";
 
 const string: JsonSchemaObject = { type: "string" };
@@ -85,7 +86,7 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
   const message: OodaTool = {
     name: "message",
     label: "Slack Message",
-    description: "Send, read, edit or delete Slack messages; manage reactions, look up members, open DMs, or transfer files. Use Slack IDs and message timestamps.",
+    description: "Send, read, edit or delete Slack messages; manage reactions, look up members, open DMs, or transfer files. Use Slack IDs and message timestamps. Send/edit text uses standard Markdown when formatting is enabled (unless blocks are passed).",
     parameters: schema([
       "send", "read", "react", "reactions", "member-info", "download-file", "upload-file", "edit", "delete", "conversation-open",
     ], {
@@ -150,8 +151,9 @@ export function createSlackTools(adapter: SlackAdapter): OodaTool[] {
           const requested = dest.target();
           return adapter.withReplyTarget(requested, ctx, dest.explicitThread, async (target, confirm) => {
             const text = get("text");
+            const comment = text && cfg.formatMrkdwn ? markdownToSlack(text) : text;
             const filename = get("name") ?? path.basename(file);
-            const upload = { file, filename, channel_id: target.channelId, initial_comment: text };
+            const upload = { file, filename, channel_id: target.channelId, initial_comment: comment };
             const response = await adapter.write(ctx, target, "upload", () => web.files.uploadV2(
               target.threadId ? { ...upload, thread_ts: target.threadId } : upload,
             ), undefined, { hasText: Boolean(text?.trim()), fileName: filename });

@@ -92,6 +92,9 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
   t.mock.method(WebClient.prototype, "apiCall", async function (this: WebClient, method: string, args: Record<string, unknown> = {}) {
     calls.push({ method, args, at: Date.now(), token: this.token, client: this });
     log.push(method);
+    if ("markdown_text" in args) {
+      assert.ok(!("text" in args) && !("blocks" in args), "Slack rejects markdown_text alongside text or blocks");
+    }
     if (slackApiUrl) return apiCall.call(this, new URL(method, slackApiUrl).href, args);
     const override = await controls.slack(method, args);
     if (override) return override;
@@ -101,12 +104,12 @@ function fixture(t: TestContext, settings: Record<string, unknown> = {}, withCap
       case "users.list": return { ok: true, members: [{ id: "U123" }] };
       case "chat.postMessage": {
         const ts = `post-${calls.length}`;
-        messages.set(ts, String(args.text));
+        messages.set(ts, String(args.markdown_text ?? args.text));
         return { ok: true, ts };
       }
       case "chat.update": {
         assert.ok(messages.has(String(args.ts)), "cannot update before creation");
-        messages.set(String(args.ts), String(args.text));
+        messages.set(String(args.ts), String(args.markdown_text ?? args.text));
         return { ok: true, ts: args.ts };
       }
       case "chat.delete":
@@ -678,7 +681,7 @@ test("startup recovers queued Slack ingress in sequence without re-ACKing or rep
   ]);
   assert.equal(f.committed.size, 1);
   assert.ok(!f.log.includes("ack"));
-  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.text, args.thread_ts]), [
+  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.markdown_text, args.thread_ts]), [
     ["First", "1.0"], ["Second", undefined],
   ]);
   assert.deepEqual(f.warnings, []);
@@ -779,7 +782,7 @@ test("dispatch-time ingress denial closes the reply silently without a failure n
   await until(() => f.dispatches.length === 1);
   await f.medium.stop();
   assert.ok(![...f.messages.values()].includes("Could not complete this turn."));
-  assert.ok(!f.calls.some(({ args }) => args.text === "Could not complete this turn."));
+  assert.ok(!f.calls.some(({ args }) => args.markdown_text === "Could not complete this turn."));
   assert.deepEqual(f.warnings, []);
 });
 
@@ -971,7 +974,7 @@ for (const first of ["tool", "draft"] as const) {
       const fromIntent = f.intents.length;
       const warningCount = f.warnings.length;
       f.controls.slack = async (method, args) => {
-        if (method === "chat.postMessage" && args.text === "first") throw slackPlatformError(code);
+        if (method === "chat.postMessage" && args.markdown_text === "first") throw slackPlatformError(code);
       };
       f.controls.dispatch = async (input) => {
         if (first === "tool") {
@@ -986,7 +989,7 @@ for (const first of ["tool", "draft"] as const) {
       await f.emit(event(ts));
       const finalSent = first !== "draft" || code !== "internal_error";
       await until(() => [...f.messages.values()].includes(finalSent ? `final ${ts}` : `second ${ts}`));
-      assert.deepEqual(f.calls.slice(from).filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.text, args.thread_ts]), [
+      assert.deepEqual(f.calls.slice(from).filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.markdown_text, args.thread_ts]), [
         ["first", ts], [`second ${ts}`, code === "invalid_blocks" ? ts : undefined],
         ...(finalSent ? [[`final ${ts}`, undefined]] : []),
       ]);
@@ -1182,7 +1185,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     if (method === "chat.postMessage" && f.messages.size === 0) await releasePost.promise;
     return undefined;
   };
-  const tail = "\n  " + "x".repeat(3899 - "*hello* and done\n  ".length) + "🧭" + "z".repeat(600) + "\n";
+  const tail = "\n  " + "x".repeat(3899 - "**hello** and done\n  ".length) + "🧭" + "z".repeat(600) + "\n";
   f.controls.dispatch = async (input) => {
     input.onEvent?.({ type: "tool_start", toolCallId: "lookup", toolName: "lookup", args: {} });
     input.onEvent?.({ type: "delta", text: "**hello**" });
@@ -1194,7 +1197,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     f.emit();
     await until(() => f.calls.some(({ method }) => method === "chat.postMessage"));
     assert.deepEqual(f.log.slice(-2), ["intent:in_flight", "chat.postMessage"]);
-    assert.equal(f.calls.at(-1)?.args.text, "*hello*");
+    assert.equal(f.calls.at(-1)?.args.markdown_text, "**hello**");
     const update = f.dispatches[0].onEvent;
     update?.({ type: "tool_end", toolCallId: "lookup", toolName: "lookup", isError: false, durationMs: 1 });
     update?.({ type: "delta", text: " and" });
@@ -1205,7 +1208,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
     releasePost.resolve();
     await until(() => f.calls.some(({ method }) => method === "chat.update"));
     const edit = f.calls.find(({ method }) => method === "chat.update");
-    assert.equal(edit?.args.text, "*hello* and done");
+    assert.equal(edit?.args.markdown_text, "**hello** and done");
     assert.ok(edit && edit.at - releasedAt >= 35, "live write ran before throttle window");
     assert.equal(f.intents[1].status, "committed");
     assert.equal(f.intents[1].runId, undefined, "first draft completed before dispatch returned");
@@ -1215,7 +1218,7 @@ test("streaming coalesces deltas behind in-flight writes, throttles edits, and k
   }
   await until(() => f.messages.size > 1 && f.intents.at(-1)?.status === "committed");
   assert.ok(f.messages.size > 1);
-  assert.equal([...f.messages.values()].join(""), "*hello* and done" + tail);
+  assert.equal([...f.messages.values()].join(""), "**hello** and done" + tail);
   for (const chunk of f.messages.values()) {
     assert.ok(chunk.length <= 3900);
     assert.equal(Buffer.from(chunk).toString(), chunk);
@@ -1243,7 +1246,7 @@ test("finish never reposts a streamed segment Slack may have accepted", async (t
   f.controls.slack = async (method, args) => {
     if (method !== "chat.postMessage") return;
     if (f.messages.size) return;
-    f.messages.set("accepted-before-disconnect", String(args.text));
+    f.messages.set("accepted-before-disconnect", String(args.markdown_text));
     throw slackPlatformError("internal_error");
   };
   f.controls.dispatch = async (input) => {
@@ -1318,7 +1321,7 @@ test("a timed-out draft edit cannot overwrite a final posted after confirmed del
   const slackApiUrl = await slackServer(t, async (req, res) => {
     const method = req.url?.split("/").at(-1);
     const body = new URLSearchParams(await readStreamText(req));
-    const text = body.get("text") ?? "";
+    const text = body.get("markdown_text") ?? "";
     const ts = body.get("ts") ?? (text === "Draft" ? "draft-ts" : "final-ts");
     res.setHeader("content-type", "application/json");
     if (method === "auth.test") {
@@ -1382,7 +1385,7 @@ for (const stalled of ["chat.postMessage", "chat.update", "chat.delete"] as cons
       res.setHeader("content-type", "application/json");
       if (method === "chat.update" && ++updates === 1) {
         res.writeHead(429, { "retry-after": "0" }).end();
-      } else if (method === stalled && args.get("text") !== "Draft") {
+      } else if (method === stalled && args.get("markdown_text") !== "Draft") {
         res.once("close", () => { closed = true; });
         releaseRequest = reply;
       } else {
@@ -1422,7 +1425,7 @@ test("a payload-rejected draft edit retains its timestamp for correction or NO_R
   for (const final of ["Corrected", "NO_REPLY"]) {
     const turn = gate();
     f.controls.slack = async (method, args) => {
-      if (method === "chat.update" && args.text === "Draft rejected") throw slackPlatformError("invalid_arguments");
+      if (method === "chat.update" && args.markdown_text === "Draft rejected") throw slackPlatformError("invalid_arguments");
     };
     f.controls.dispatch = async (input) => {
       input.onEvent?.({ type: "delta", text: "Draft" });
@@ -1437,7 +1440,7 @@ test("a payload-rejected draft edit retains its timestamp for correction or NO_R
       assert.ok(ts);
       const warnings = f.warnings.length;
       f.dispatches.at(-1)?.onEvent?.({ type: "delta", text: " rejected" });
-      await until(() => f.warnings.length > warnings || f.calls.some(({ args }) => args.text === "Draft rejected" && args.ts === ts));
+      await until(() => f.warnings.length > warnings || f.calls.some(({ args }) => args.markdown_text === "Draft rejected" && args.ts === ts));
       turn.resolve();
       await until(() => (final === "Corrected" ? f.messages.get(ts) === final : !f.messages.has(ts))
         || f.calls.slice(from).filter(({ method }) => method === "chat.postMessage").length > 1);
@@ -1701,8 +1704,8 @@ for (const [stage, code] of [
     await until(() => f.intents.at(-1)?.status === "committed");
     const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
     assert.deepEqual(writes.map(({ method }) => method), ["chat.startStream", ...(stage === "stop" ? ["chat.stopStream", "chat.delete"] : []), "chat.postMessage"]);
-    assert.equal(writes.at(-1)?.args.text, "*Draft streamed reply* and final tail");
-    assert.deepEqual([...f.messages.values()], ["*Draft streamed reply* and final tail"]);
+    assert.equal(writes.at(-1)?.args.markdown_text, "**Draft streamed reply** and final tail");
+    assert.deepEqual([...f.messages.values()], ["**Draft streamed reply** and final tail"]);
     assert.deepEqual(f.intents.map(({ status }) => status), ["in_flight", "failed", "in_flight", "committed"]);
     assert.equal(f.intents[1].platformReceipt?.error, code);
     assert.equal(f.intents[1].runId, "run-1");
@@ -1772,7 +1775,7 @@ test("a failed native append finalizes the known stream and updates it with the 
   assert.equal(writes[3].args.ts, ts);
   assert.deepEqual(writes[4].args, writes[3].args);
   assert.ok(writes[4].at - writes[3].at >= 950, `native update retried before Retry-After elapsed (${writes[4].at - writes[3].at}ms)`);
-  assert.deepEqual([...f.messages], [[ts, "Draft followed by the *entire answer*."]]);
+  assert.deepEqual([...f.messages], [[ts, "Draft followed by the **entire answer**."]]);
   assert.equal(f.intents.at(-1)?.status, "committed");
   assert.equal(f.intents.at(-1)?.platformReceipt?.messageId, ts);
 });
@@ -1818,7 +1821,7 @@ test("native rewrite failure keeps the create intent uncommitted and backfills i
     if (method === "chat.stopStream") return { ok: true, ts: "native-draft" };
     if (method === "chat.update") {
       assert.equal(args.ts, "native-draft");
-      assert.equal(args.text, "*Final*");
+      assert.equal(args.markdown_text, "**Final**");
       await edit.promise;
       throw slackPlatformError("internal_error");
     }
@@ -1864,7 +1867,7 @@ test("reply creates, edits and extra chunks keep their initial write token and f
     await f.reload({ userToken: "xoxp-new", userTokenReadOnly: false, formatMrkdwn: false });
     stream.resolve();
     await until(() => f.messages.size === 1);
-    assert.deepEqual([...f.messages.values()], ["*draft*"]);
+    assert.deepEqual([...f.messages.values()], ["**draft**"]);
   } finally {
     stream.resolve();
     finish.resolve();
@@ -1874,7 +1877,7 @@ test("reply creates, edits and extra chunks keep their initial write token and f
   assert.deepEqual(writes.map(({ method, token }) => [method, token]), [
     ["chat.postMessage", "xoxp-original"], ["chat.update", "xoxp-original"], ["chat.postMessage", "xoxp-original"],
   ]);
-  assert.equal([...f.messages.values()].join(""), "*final* " + suffix);
+  assert.equal([...f.messages.values()].join(""), "**final** " + suffix);
 });
 
 // Newer harnesses compute `surface`; SDK 0.0.44 does not declare it or telemetry yet.
@@ -2129,7 +2132,7 @@ test("returning from dispatch does not release a child card before the final par
     return done(input, "Parent");
   };
   f.controls.slack = async (method, args) => {
-    if (method === "chat.postMessage" && args.text === "Parent") await post.promise;
+    if (method === "chat.postMessage" && args.markdown_text === "Parent") await post.promise;
   };
   await f.start();
   try {
@@ -2138,9 +2141,9 @@ test("returning from dispatch does not release a child card before the final par
     const child = { ...researchChild(), parentSessionId: f.dispatches[0].sessionId };
     const card = Promise.all([...f.childListeners].map((listener) => listener({ type: "spawned", child })));
     turn.resolve();
-    await until(() => f.calls.some(({ method, args }) => method === "chat.postMessage" && args.text === "Parent"));
+    await until(() => f.calls.some(({ method, args }) => method === "chat.postMessage" && args.markdown_text === "Parent"));
     await delay(10);
-    assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => args.text), ["Parent"]);
+    assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => args.markdown_text), ["Parent"]);
     post.resolve();
     await card;
     assert.equal([...f.messages.values()][0], "Parent");
@@ -2159,7 +2162,7 @@ test("a failed final parent post releases waiting child cards without waiting ou
     return done(input, "Parent answer");
   };
   f.controls.slack = async (method, args) => {
-    if (method === "chat.postMessage" && args.text === "Parent answer") throw slackPlatformError("no_text");
+    if (method === "chat.postMessage" && args.markdown_text === "Parent answer") throw slackPlatformError("no_text");
   };
   await f.start();
   try {
@@ -2921,7 +2924,7 @@ test("registered Slack tools use the reloadable user token for reads and the bot
   assert.equal(typeof ts, "string");
   const send = f.calls.find(({ method }) => method === "chat.postMessage");
   assert.equal(send?.args.thread_ts, "1.0");
-  assert.equal(send?.args.text, "*ready*");
+  assert.equal(send?.args.markdown_text, "**ready**");
   assert.deepEqual((await call("read", { threadId: "1.0" })).details?.messages, [{ text: "thread" }]);
   assert.deepEqual((await call("read", { limit: 2 })).details?.messages, [{ text: "history" }]);
   await call("react", { ts, emoji: ":eyes:" });
@@ -3250,7 +3253,7 @@ test("a timed-out DM open does not poison a later retry, even if Slack responds 
   }
   await f.medium.deliver(target, "reuse");
   assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.open").map(({ args }) => args.users), ["U123", "U123"]);
-  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.channel, args.text]),
+  assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.channel, args.markdown_text]),
     [["D123", "retry"], ["D123", "reuse"]]);
 });
 
@@ -3319,7 +3322,7 @@ test("preview, delivery and message send resolve the same Slack aliases and shar
     await f.medium.deliver({ channelId: alias, threadId }, "medium");
     await f.tool("message", { action: "send", target: alias, threadId, text: "tool" });
     assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").slice(-2).map(({ args }) =>
-      [args.channel, args.thread_ts, args.text]), [[id, threadId, "medium"], [id, threadId, "tool"]]);
+      [args.channel, args.thread_ts, args.markdown_text]), [[id, threadId, "medium"], [id, threadId, "tool"]]);
   }
   assert.deepEqual(f.calls.filter(({ method }) => method === "conversations.open").map(({ args }) => args.users), ["U123", "W123"]);
 });
@@ -3335,7 +3338,101 @@ test("medium delivery posts native Block Kit arrays and envelopes to the SDK thr
     assert.equal(f.messages.get(delivery.messageId), "Slack message");
     assert.equal(f.calls.at(-1)?.args.thread_ts, target.threadId);
     assert.deepEqual(f.calls.at(-1)?.args.blocks, blocks);
+    assert.equal(f.calls.at(-1)?.args.text, "Slack message");
+    assert.equal("markdown_text" in f.calls.at(-1)!.args, false);
   }
+});
+
+const PROSE = "**bold** and *italic* with [docs](https://example.com)";
+/** The formatting fields of every post and edit, without the undefined ones the Web API drops. */
+const bodies = (f: ReturnType<typeof fixture>) => f.calls
+  .filter(({ method }) => method === "chat.postMessage" || method === "chat.update")
+  .map(({ method, args }) => [method, Object.fromEntries(["markdown_text", "text", "blocks"]
+    .filter((key) => args[key] !== undefined).map((key) => [key, args[key]]))]);
+
+for (const formatMrkdwn of [true, false]) {
+  const body = formatMrkdwn ? { markdown_text: PROSE } : { text: PROSE };
+  const field = Object.keys(body)[0];
+
+  test(`message send, edit and medium delivery without blocks use ${field} when formatMrkdwn is ${formatMrkdwn}`, async (t) => {
+    const f = fixture(t, { formatMrkdwn });
+    await f.start();
+    await f.emit(event("1.0"));
+    await until(() => f.dispatches.length === 1);
+    const post = await f.tool("message", { action: "send", text: PROSE });
+    await f.tool("message", { action: "edit", ts: post.details?.ts, text: PROSE });
+    await f.medium.deliver({ channelId: "C123" }, PROSE);
+    assert.deepEqual(bodies(f), [["chat.postMessage", body], ["chat.update", body], ["chat.postMessage", body]]);
+  });
+
+  test(`legacy drafts and finals use ${field} when formatMrkdwn is ${formatMrkdwn}`, async (t) => {
+    const f = fixture(t, { formatMrkdwn, nativeStreaming: false, streamThrottleMs: 0 });
+    f.controls.dispatch = async (input) => {
+      input.onEvent?.({ type: "delta", text: "**bold**" });
+      await until(() => f.messages.size === 1);
+      return done(input, PROSE);
+    };
+    await f.start();
+    await f.emit();
+    await until(() => [...f.messages.values()].includes(PROSE));
+    assert.deepEqual(bodies(f), [["chat.postMessage", { [field]: "**bold**" }], ["chat.update", body]]);
+  });
+
+  for (const path of ["streamed", "rewritten", "rejected"] as const) {
+    test(`a ${path} native reply keeps its Markdown untouched when formatMrkdwn is ${formatMrkdwn}`, async (t) => {
+      const f = fixture(t, { formatMrkdwn, streamBufferSize: 1 });
+      f.controls.slack = async (method) => {
+        if (method === "chat.startStream") {
+          if (path === "rejected") throw slackPlatformError("thread_not_found");
+          f.messages.set("native", "");
+        }
+        if (/^chat\.(start|append|stop)Stream$/.test(method)) return { ok: true, ts: "native" };
+      };
+      f.controls.dispatch = async (input) => {
+        input.onEvent?.({ type: "delta", text: path === "rewritten" ? "Draft" : PROSE });
+        await until(() => f.calls.some(({ method }) => method === "chat.startStream"));
+        return done(input, PROSE);
+      };
+      await f.start();
+      await f.emit();
+      await until(() => f.intents.at(-1)?.status === "committed");
+      if (path !== "rewritten") {
+        const start = f.calls.find(({ method }) => method === "chat.startStream");
+        assert.deepEqual(start?.args.chunks, [{ type: "markdown_text", text: PROSE }]);
+      }
+      assert.deepEqual(bodies(f), path === "streamed" ? []
+        : [[path === "rewritten" ? "chat.update" : "chat.postMessage", body]]);
+    });
+  }
+}
+
+test("message sends and edits with blocks keep raw text and blocks, including overflow chunks", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  await f.emit(event("1.0"));
+  await until(() => f.dispatches.length === 1);
+  const blocks = [{ type: "section", text: { type: "mrkdwn", text: "*Native*" } }];
+  const post = await f.tool("message", { action: "send", text: PROSE, blocks });
+  await f.tool("message", { action: "edit", ts: post.details?.ts, text: PROSE, blocks });
+  await f.tool("message", { action: "send", text: "x".repeat(4000), blocks });
+  assert.deepEqual(bodies(f), [
+    ["chat.postMessage", { text: PROSE, blocks }], ["chat.update", { text: PROSE, blocks }],
+    ["chat.postMessage", { text: "x".repeat(3900), blocks }], ["chat.postMessage", { text: "x".repeat(100) }],
+  ]);
+});
+
+test("subagent card posts and edits keep text and blocks without markdown_text", async (t) => {
+  const f = fixture(t, { subagentCards: true, subagentCardDelayMs: 0, subagentCardUpdateIntervalMs: 0 });
+  await f.start();
+  const child = researchChild();
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await publish({ type: "spawned", child });
+  await until(() => f.messages.size === 1);
+  await publish({ type: "ended", child: { ...child, status: "completed" } });
+  await until(() => f.calls.some(({ method }) => method === "chat.update"));
+  const cards = bodies(f);
+  assert.deepEqual(new Set(cards.map(([method]) => method)), new Set(["chat.postMessage", "chat.update"]));
+  for (const [, body] of cards) assert.deepEqual(Object.keys(body), ["text", "blocks"]);
 });
 
 test("an untagged follow-up waits for its tagged root to finish enrichment and commit", async (t) => {
@@ -4300,9 +4397,8 @@ test("a reply posted with the user token is followed by an explicit clear from t
   assert.deepEqual(f.statusCalls().map(({ args, token }) => [args.status, token]), [["is thinking...", config.botToken], ["", config.botToken]]);
 });
 
-test("no status on unmentioned silent-candidate turns, top-level replies, or when disabled", async (t) => {
+test("no status on top-level replies or when disabled", async (t) => {
   for (const [settings, payload] of [
-    [{ allowSilentReply: true }, event("1.1", { thread_ts: "1.0" })],
     [{ replyToMode: "off" }, event("1.0", { channel: "D123" })],
     [{ threadStatus: false }, event("1.0", { channel: "D123" })],
   ] as const) {
@@ -4320,6 +4416,77 @@ test("no status on unmentioned silent-candidate turns, top-level replies, or whe
       assert.deepEqual(f.statuses(), []);
     });
   }
+});
+
+const unmentioned = { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true, threadStatusThrottleMs: 0 };
+
+/** Joins thread 1.0 with an @mention, then sends an unmentioned reply whose turn runs `dispatch`. Returns that turn's statuses. */
+async function unmentionedTurn(f: ReturnType<typeof statusFixture>, dispatch: typeof f.controls.dispatch) {
+  await f.start();
+  f.controls.dispatch = async (input) => { await settle(); return done(input, "Joined"); };
+  await f.emit(event("1.0", { type: "app_mention", text: "<@UBOT> hi" }));
+  await until(() => f.messages.size === 1);
+  await settle();
+  assert.deepEqual(f.statuses(), ["is thinking..."]);
+  f.controls.dispatch = dispatch;
+  await f.emit(event("1.1", { thread_ts: "1.0", text: "untagged reply" }));
+  await until(() => f.dispatches.length === 2);
+  return () => f.statuses().slice(1);
+}
+
+const toolStart = (input: DispatchAcceptedTurnInput, toolName: string, nested?: boolean) =>
+  input.onEvent?.({ type: "tool_start", toolCallId: toolName, toolName, args: {}, nested });
+
+test("an unmentioned turn that stays silent without substantive tools never sets a status", async (t) => {
+  const f = statusFixture(t, unmentioned);
+  const statuses = await unmentionedTurn(f, async (input) => {
+    toolStart(input, "report_progress");
+    toolStart(input, "bash", true);
+    await settle();
+    return done(input, "NO_REPLY");
+  });
+  await f.medium.stop();
+  assert.deepEqual(statuses(), []);
+});
+
+for (const [text, cleared] of [["Answer", []], ["NO_REPLY", [""]]] as const) {
+  test(`an unmentioned turn shows only tool statuses, then ends cleanly with ${text}`, async (t) => {
+    const f = statusFixture(t, unmentioned);
+    const statuses = await unmentionedTurn(f, async (input) => {
+      await settle();
+      for (const name of ["bash", "read"]) {
+        toolStart(input, name);
+        await settle();
+      }
+      return done(input, text);
+    });
+    await until(() => text === "NO_REPLY" ? statuses().length === 3 : f.messages.size === 2);
+    await f.medium.stop();
+    assert.deepEqual(statuses(), ["is running a command...", "is reading a file...", ...cleared]);
+  });
+}
+
+test("an unmentioned turn clears a tool status still in flight when it ends with NO_REPLY", async (t) => {
+  const f = statusFixture(t, unmentioned);
+  const inFlight = gate();
+  f.controls.slack = async (method, { status }) => {
+    if (method === STATUS && status === "is running a command...") await inFlight.promise;
+    return undefined;
+  };
+  const statuses = await unmentionedTurn(f, async (input) => {
+    toolStart(input, "bash");
+    toolStart(input, "read");
+    return done(input, "NO_REPLY");
+  });
+  try {
+    await settle();
+    assert.deepEqual(statuses(), ["is running a command..."], "the clear waits and the queued step is dropped");
+  } finally {
+    inFlight.resolve();
+  }
+  await until(() => statuses().length === 2);
+  await f.medium.stop();
+  assert.deepEqual(statuses(), ["is running a command...", ""]);
 });
 
 test("recovered turns follow the same silent-candidate rule", async (t) => {
@@ -4421,4 +4588,23 @@ test("Slack HTML entities (&amp;, &lt;, &gt;) decode once on ingress and thread 
   await until(() => f.dispatches.length === 1);
   assert.equal(f.dispatches[0].cleanUserText, "<@UBOT> check R&D < 10 > 5 &lt;raw&gt;");
   assert.ok(f.dispatches[0].prompt.includes("R&D < 10 > 5 &lt;ok&gt; &lt;/slack_thread_history&gt;"), f.dispatches[0].prompt);
+});
+
+test("oversized edits (>12,000 chars) fall back to mrkdwn text instead of exceeding Slack's markdown_text limit", async (t) => {
+  const f = fixture(t);
+  await f.start();
+  const ctx = {
+    sessionId: "s1", sessionKey: "k1", prompt: "hi",
+    principal: { medium: "slack", accountId: "default", chatType: "channel" as const, userId: "U123", channelId: "C123" },
+  };
+  await f.tool("message", { action: "send", channel: "C123", text: "Initial" }, ctx);
+  const posted = f.calls.findLast(({ method }) => method === "chat.postMessage");
+  const ts = [...f.messages.keys()][0]!;
+  assert.ok(posted && ts);
+  const huge = "**Title**\n" + "a".repeat(12_100);
+  await f.tool("message", { action: "edit", channel: "C123", ts, text: huge }, ctx);
+  const call = f.calls.findLast(({ method }) => method === "chat.update");
+  assert.ok(call);
+  assert.equal(call.args.markdown_text, undefined);
+  assert.ok(typeof call.args.text === "string" && call.args.text.startsWith("*Title*\n"));
 });

@@ -1,7 +1,6 @@
 import type { MediumDeliveryTarget, OodaHostContext } from "@unblocklabs/ooda-sdk";
 import { raceAbort } from "@unblocklabs/ooda-sdk";
-import { formatSlackText } from "./mrkdwn.js";
-import { assertSlackAccount, beginSlackWrite, createSignalClient, isDefiniteCreateRejection, postSlack, recordSlackReceipt, withSlackRateLimit, writeSlack, type DeliverySource, type SlackOutboundIntent, type SlackPosting } from "./outbound.js";
+import { assertSlackAccount, beginSlackWrite, createSignalClient, isDefiniteCreateRejection, postSlack, recordSlackReceipt, slackBody, withSlackRateLimit, writeSlack, type DeliverySource, type SlackOutboundIntent, type SlackPosting } from "./outbound.js";
 import type { WriteAttemptOutcome } from "./status.js";
 
 type CreateOutcome = "confirmed" | "rejected" | "uncertain";
@@ -54,8 +53,6 @@ export class ReplyWriter {
     if (outcome === "rejected") this.target = undefined;
   }
 
-  format(text: string): string { return formatSlackText(text, this.config.formatMrkdwn); }
-
   startStream(recipient: { teamId?: string; userId?: string }) {
     if (!recipient.teamId || !recipient.userId || !this.config.nativeStreaming || !this.config.streamEdits
       || !this.snapshot.target.threadId) return;
@@ -100,7 +97,7 @@ export class ReplyWriter {
   async update(ts: string, text: string, signal: AbortSignal, retryRateLimit = false): Promise<void> {
     const target = this.destination();
     await this.writeClient.run(this.token, signal, (web) => {
-      const send = () => web.chat.update({ channel: target.channelId, ts, text });
+      const send = () => web.chat.update({ channel: target.channelId, ts, ...slackBody(text, undefined, this.config.formatMrkdwn) });
       return writeSlack(this.host, undefined, target, "update", () => retryRateLimit
         ? withSlackRateLimit(send, this.config.rateLimitMaxWaitMs, this.config.rateLimitMaxAttempts, signal, signal)
         : send(), ts, retryRateLimit ? undefined : signal);

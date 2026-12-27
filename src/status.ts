@@ -38,6 +38,10 @@ export class SlackStatus {
   /** A replaced bot token may have the missing capability. */
   reset(): void { this.unsupportedToken = undefined; }
 
+  warnClearFailed(channelId: string, threadId: string | null | undefined, outcome: "rejected" | "unknown"): void {
+    this.logger.warn("Slack thread status clear did not succeed", { channelId, threadId: threadId ?? undefined, outcome });
+  }
+
   supports(token: string | undefined): token is string {
     return Boolean(token) && token !== this.unsupportedToken;
   }
@@ -91,11 +95,12 @@ export class TurnStatus {
   private clearing?: Promise<void>;
 
   constructor(private readonly sender: SlackStatus, private readonly turn: StatusTurn) {
-    this.enabled = turn.cfg.threadStatus && Boolean(turn.threadId) && !turn.allowSilentReply;
+    this.enabled = turn.cfg.threadStatus && Boolean(turn.threadId);
   }
 
   start(): void {
-    if (this.enabled) this.launch(this.turn.cfg.threadStatusText);
+    // A turn that may stay silent shows nothing until it does real work; onEvent starts its status.
+    if (this.enabled && !this.turn.allowSilentReply) this.launch(this.turn.cfg.threadStatusText);
   }
 
   onEvent(event: TurnEvent): void {
@@ -150,7 +155,8 @@ export class TurnStatus {
       if (this.shown) {
         const timeoutMs = this.turn.cfg.threadStatusTimeoutMs;
         const clearSignal = timeoutMs ? AbortSignal.timeout(timeoutMs) : new AbortController().signal;
-        await this.sender.send(this.turn, "", clearSignal);
+        const outcome = await this.sender.send(this.turn, "", clearSignal);
+        if (outcome !== "ok") this.sender.warnClearFailed(this.turn.channelId, this.turn.threadId, outcome);
       }
     })();
   }

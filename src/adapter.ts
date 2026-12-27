@@ -11,8 +11,7 @@ import { ambientSlackEvent, decodeSlackEntities, routeSlackEvent, slackSenderWor
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
 import { downloadSlackFile } from "./files.js";
-import { formatSlackText } from "./mrkdwn.js";
-import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, SlackDeliveryRejectedError, SlackPostUncertainError, slackBlocks, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting, type SlackReceiptDetails } from "./outbound.js";
+import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, SlackDeliveryRejectedError, SlackPostUncertainError, slackBlocks, slackBody, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting, type SlackReceiptDetails } from "./outbound.js";
 import { SlackReply } from "./reply.js";
 import { SlackStatus, type WriteAttemptOutcome } from "./status.js";
 import { ReplyWriter, type ReplyTargetClaim } from "./writer.js";
@@ -837,9 +836,9 @@ export class SlackAdapter implements OodaMedium {
   }
 
   update(target: MediumDeliveryTarget, ts: string, text: string, blocks: SlackBlocks | undefined, source: DeliverySource) {
-    const formatted = formatSlackText(text, this.cfg.formatMrkdwn && !blocks);
+    const { formatMrkdwn } = this.cfg;
     return this.write(source, target, "update", () =>
-      this.webClient.chat.update({ channel: target.channelId, ts, text: formatted, blocks }), ts);
+      this.webClient.chat.update({ channel: target.channelId, ts, ...slackBody(text, blocks, formatMrkdwn) }), ts);
   }
 
   async send(target: MediumDeliveryTarget, text: string, blocks: SlackBlocks | undefined, source: DeliverySource, onSent?: () => void) {
@@ -850,8 +849,9 @@ export class SlackAdapter implements OodaMedium {
   private async sendChunks(posting: SlackPosting, { destination, evictDm }: ResolvedDelivery, text: string,
     blocks?: SlackBlocks, source?: DeliverySource, onSent?: () => void) {
     const target = { ...destination, accountId: posting.cfg.accountId };
-    const formatted = formatSlackText(text, posting.cfg.formatMrkdwn && !blocks);
-    const chunks = splitSlackText(formatted || (blocks?.length ? "Slack message" : ""));
+    // Text sent with blocks is Slack mrkdwn, including overflow chunks that carry no blocks themselves.
+    const chunkPosting = blocks ? { ...posting, cfg: { ...posting.cfg, formatMrkdwn: false } } : posting;
+    const chunks = splitSlackText(text || (blocks?.length ? "Slack message" : ""));
     const posts = [];
     for (const [index, chunk] of chunks.entries()) {
       const chunkSource = source?.operationId ? { ...source, operationId: `${source.operationId}:${index}` } : source;
@@ -867,7 +867,7 @@ export class SlackAdapter implements OodaMedium {
       }
       const endWrite = source ? this.replyWrites.get(source.sessionId)?.beginWrite(target) : undefined;
       try {
-        posts.push(await postSlack(this.host, posting, target, chunk, index === 0 ? blocks : undefined, chunkSource));
+        posts.push(await postSlack(this.host, chunkPosting, target, chunk, index === 0 ? blocks : undefined, chunkSource));
       } catch (error) {
         const rejected = isDefiniteCreateRejection(error);
         endWrite?.(rejected ? "noop" : "uncertain");
