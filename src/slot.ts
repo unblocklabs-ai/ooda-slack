@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { isDefiniteCreateRejection, isLostMessage, slackError, SlackPostUncertainError } from "./outbound.js";
+import { isDefiniteCreateRejection, isGoneMessage, isLostMessage, slackError, SlackPostUncertainError } from "./outbound.js";
 
+/** Edits can no longer land. Unless the code proves that the message is gone, Slack still shows it. */
 type Lost = { kind: "lost"; ts: string; code: string };
 type Uncertain = { kind: "uncertain"; operationId: string };
 
@@ -16,6 +17,15 @@ type SlotRender = { kind: "created" | "posted"; ts: string } | { kind: "deferred
 /** One logical Slack message. The owner serializes renders and deletes. */
 export class SlackMessageSlot {
   private state: SlotState = { kind: "empty" };
+  private readonly operationId?: string;
+
+  /** An owner-supplied operation ID makes creates durable; the rest resumes what an earlier attempt left. */
+  constructor(seed: { operationId?: string; ts?: string; uncertain?: boolean; uneditable?: boolean } = {}) {
+    this.operationId = seed.operationId;
+    if (seed.ts && seed.uneditable) this.state = { kind: "lost", ts: seed.ts, code: "cant_update_message" };
+    else if (seed.ts) this.state = { kind: "posted", ts: seed.ts };
+    else if (seed.uncertain) this.state = { kind: "uncertain", operationId: seed.operationId ?? randomUUID() };
+  }
 
   get empty(): boolean { return this.state.kind === "empty"; }
   get uncertain(): boolean { return this.state.kind === "uncertain"; }
@@ -50,7 +60,7 @@ export class SlackMessageSlot {
     if (state.kind === "lost" && !delivery.replaceLost) return state;
 
     // A definite rejection frees the slot; the next create may claim a different thread.
-    const operationId = randomUUID();
+    const operationId = this.operationId ?? randomUUID();
     this.state = { kind: "creating", operationId };
     try {
       const ts = await delivery.post(operationId);
@@ -64,7 +74,7 @@ export class SlackMessageSlot {
   }
 
   async delete(remove: (ts: string) => Promise<void>): Promise<void> {
-    if (this.state.kind !== "posted") return;
+    if (this.state.kind !== "posted" && !(this.state.kind === "lost" && !isGoneMessage(this.state.code))) return;
     try {
       await remove(this.state.ts);
     } catch (error) {

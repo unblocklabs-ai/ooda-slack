@@ -319,7 +319,7 @@ export class ChildCardPresenter {
   private readonly closedCards = new Map<string, { ended: boolean }>();
   private readonly waitingForParent = new Map<string, Promise<void>>();
   private readonly client = createSignalClient();
-  private phase: "active" | "reconnecting" | "stopping" = "active";
+  private phase: "active" | "reconnecting" | "stopping" = "reconnecting";
 
   constructor(private readonly host: OodaHostContext, private readonly clients: () => SlackPosting,
     private readonly terminalSignal: () => AbortSignal) {}
@@ -333,6 +333,9 @@ export class ChildCardPresenter {
       if (this.waitingForParent.get(sessionId) === promise) this.waitingForParent.delete(sessionId);
     };
   }
+
+  /** Track children from here on. Their cards render once `resume` reports a connection. */
+  beginConnect(): void { this.phase = "reconnecting"; }
 
   prepareToStop(reconnecting: boolean) {
     this.phase = reconnecting ? "reconnecting" : "stopping";

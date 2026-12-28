@@ -31,6 +31,8 @@ With `subagentCards` enabled, each interactive orchestrator gets one card, updat
 
 Ingress commits through the host before ACK. Slack dispatches each accepted event by its receipt in session order, including follow-ups; the old `queueMode` setting no longer changes this. On startup, the host can provide queued ingress to resume without ACKing again. Automatic subagent card edits record `update` receipts separately from the create intent. Reply segments and explicit tool writes also record intents. Host calls to `deliver` can record an intent only when the target resolves to an existing session.
 
+On SDK 1.15 hosts, the host stores each finished reply before Slack shows it and redelivers it after a crash. Reply chunks are recorded under `turn:<eventId>:final`, and a draft's timestamp is saved as soon as Slack returns it, so recovery edits that message instead of posting another. A send that never connected (DNS failure, refused connection) is retried. A send Slack may have accepted is marked `unknown` and never repeated. If Slack no longer allows a draft to be edited, delivery fails with `draft_uneditable` instead of posting a duplicate. Older hosts keep plugin-managed replies.
+
 `accountId` defaults to `default`. Use a distinct label per workspace to separate ingress dedupe without changing Slack session keys.
 
 `enrichmentTimeoutMs` defaults to 10,000 (0 disables the deadline). User lookups and file downloads have separate deadlines. Unavailable attachments include their Slack file ID when present so they can be retried with `message download-file`.

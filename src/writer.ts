@@ -1,6 +1,6 @@
 import type { MediumDeliveryTarget, OodaHostContext } from "@unblocklabs/ooda-sdk";
 import { raceAbort } from "@unblocklabs/ooda-sdk";
-import { assertSlackAccount, beginSlackWrite, createSignalClient, isDefiniteCreateRejection, postSlack, recordSlackReceipt, slackBody, withSlackRateLimit, writeSlack, type DeliverySource, type SlackOutboundIntent, type SlackPosting } from "./outbound.js";
+import { assertSlackAccount, beginSlackWrite, createSignalClient, isDefiniteCreateRejection, postSlack, recordSlackReceipt, replyEditBody, withSlackRateLimit, writeSlack, type DeliverySource, type SlackOutboundIntent, type SlackPosting } from "./outbound.js";
 import type { WriteAttemptOutcome } from "./status.js";
 
 type CreateOutcome = "confirmed" | "rejected" | "uncertain";
@@ -21,6 +21,8 @@ export class ReplyWriter {
     private readonly claimThread: (target: MediumDeliveryTarget) => ReplyTargetClaim,
     private readonly onVisibleWrite: (target: MediumDeliveryTarget) => void,
     private readonly onBeginWrite?: (target: MediumDeliveryTarget) => (outcome: WriteAttemptOutcome) => void,
+    /** Set when a core outbox row owns this reply. `target` is where an earlier attempt already wrote. */
+    private readonly durable?: { target?: MediumDeliveryTarget },
   ) {
     this.source = { sessionId };
     assertSlackAccount(snapshot.target, snapshot.cfg.accountId);
@@ -43,17 +45,39 @@ export class ReplyWriter {
     // A message tool may use the first implicit threaded reply before we write.
     if (this.target) return this.target;
     this.claim = this.claimThread(this.snapshot.target);
-    return this.target = { ...this.claim.target, accountId: this.config.accountId };
+    return this.target = { ...this.durable?.target ?? this.claim.target, accountId: this.config.accountId };
   }
 
   settleCreate(outcome: CreateOutcome): void {
-    if (!this.claim) return;
+    // A durable operation ID stays bound to its first target, so a rejected create keeps the claim for its retry.
+    if (!this.claim || (this.durable && outcome === "rejected")) return;
     this.claim.settle?.(outcome);
     this.claim = undefined;
     if (outcome === "rejected") this.target = undefined;
   }
 
-  startStream(recipient: { teamId?: string; userId?: string }) {
+  /** Resolves the run ID when a receipt is written: the HTTP response can arrive on either side of dispatch returning. */
+  private chunkSource(operationId: string, draft = false): DeliverySource {
+    const { source } = this;
+    return {
+      sessionId: source.sessionId, operationId, draft,
+      get runId() { return source.runId; },
+      // Durable rows take their run ID when they commit. Replaying an early intent could erase a draft's timestamp.
+      rememberIntent: this.durable ? undefined : (intent) => {
+        if (intent.runId === undefined) this.earlyCreates.set(operationId, intent);
+      },
+    };
+  }
+
+  /** Records the outcome of a durable chunk whose message already exists or is proven gone. */
+  settleChunk(operationId: string, status: "committed" | "failed", ts?: string, error?: string): void {
+    recordSlackReceipt(this.host, {
+      sessionId: this.source.sessionId, runId: this.source.runId, operationId, medium: "slack", target: this.destination(), status,
+      platformReceipt: { action: "post", messageId: ts, hasText: true, ...(error && { error }) },
+    });
+  }
+
+  startStream(recipient: { teamId?: string; userId?: string }, operationId?: string) {
     if (!recipient.teamId || !recipient.userId || !this.config.nativeStreaming || !this.config.streamEdits
       || !this.snapshot.target.threadId) return;
     const target = this.destination();
@@ -63,27 +87,28 @@ export class ReplyWriter {
       recipient_team_id: recipient.teamId, recipient_user_id: recipient.userId,
       buffer_size: this.config.streamBufferSize || undefined,
     });
-    return { streamer, record: beginSlackWrite(this.host, this.source, target, "post", undefined, { hasText: true }) };
+    const source = operationId ? this.chunkSource(operationId) : this.source;
+    let write: ReturnType<typeof beginSlackWrite> | undefined;
+    const begin = () => { write ??= beginSlackWrite(this.host, source, target, "post", undefined, { hasText: true }); };
+    if (!operationId) begin();
+    return {
+      streamer,
+      /** Records `in_flight`. A durable stream waits for its first HTTP request, so text lost in the buffer stays retryable. */
+      begin,
+      record: (...outcome: Parameters<NonNullable<typeof write>>) => write?.(...outcome),
+    };
   }
 
   beginWrite(): (outcome: WriteAttemptOutcome) => void {
     return this.onBeginWrite?.(this.destination()) ?? (() => {});
   }
 
-  async post(text: string, operationId: string, signal: AbortSignal): Promise<string> {
-    const source = this.source;
+  async post(text: string, operationId: string, signal: AbortSignal, draft = false): Promise<string> {
     const target = this.destination();
     const endWrite = this.onBeginWrite?.(target);
     const result = await this.writeClient.run(this.token, signal, (postWeb) =>
-      postSlack(this.host, { ...this.snapshot, postWeb, signal }, target, text, undefined, {
-        sessionId: source.sessionId,
-        operationId,
-        // The HTTP response can arrive on either side of dispatch returning.
-        get runId() { return source.runId; },
-        rememberIntent: (intent) => {
-          if (intent.runId === undefined) this.earlyCreates.set(operationId, intent);
-        },
-      }, undefined, signal)).catch((error: unknown) => {
+      postSlack(this.host, { ...this.snapshot, postWeb, signal }, target, text, undefined,
+        this.chunkSource(operationId, draft), undefined, signal)).catch((error: unknown) => {
         const rejected = isDefiniteCreateRejection(error);
         endWrite?.(rejected ? "noop" : "uncertain");
         this.settleCreate(rejected ? "rejected" : "uncertain");
@@ -97,7 +122,7 @@ export class ReplyWriter {
   async update(ts: string, text: string, signal: AbortSignal, retryRateLimit = false): Promise<void> {
     const target = this.destination();
     await this.writeClient.run(this.token, signal, (web) => {
-      const send = () => web.chat.update({ channel: target.channelId, ts, ...slackBody(text, undefined, this.config.formatMrkdwn) });
+      const send = () => web.chat.update({ channel: target.channelId, ts, ...replyEditBody(text, undefined, this.config.formatMrkdwn) });
       return writeSlack(this.host, undefined, target, "update", () => retryRateLimit
         ? withSlackRateLimit(send, this.config.rateLimitMaxWaitMs, this.config.rateLimitMaxAttempts, signal, signal)
         : send(), ts, retryRateLimit ? undefined : signal);
