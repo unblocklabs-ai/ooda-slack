@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import fs, { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
 import { text as readStreamText } from "node:stream/consumers";
 import { setTimeout as delay } from "node:timers/promises";
@@ -684,6 +684,136 @@ test("startup recovers queued Slack ingress in sequence without re-ACKing or rep
   assert.deepEqual(f.calls.filter(({ method }) => method === "chat.postMessage").map(({ args }) => [args.markdown_text, args.thread_ts]), [
     ["First", "1.0"], ["Second", undefined],
   ]);
+  assert.deepEqual(f.warnings, []);
+});
+
+async function downloadDir(t: TestContext) {
+  const dir = await mkdtemp(`${stateDir}slack-retention-`);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const prefix = "01234567-89ab-4cde-8123-0123456789ab-";
+
+test("startup follows a symlinked downloads root but only prunes old UUID-prefixed regular files", async (t) => {
+  const dir = await downloadDir(t);
+  await mkdir(`${dir}/shared`);
+  await symlink("shared", `${dir}/downloads`);
+  const root = `${dir}/shared`;
+  await mkdir(`${root}/${prefix}nested`);
+  const old = new Date(Date.now() - 15 * 86_400_000);
+  for (const name of [prefix + "expired", ".marker", "notes.txt", `${prefix}nested/${prefix}target`]) {
+    await writeFile(`${root}/${name}`, "old");
+    await utimes(`${root}/${name}`, old, old);
+  }
+  await symlink(`${prefix}nested/${prefix}target`, `${root}/${prefix}link`);
+  await writeFile(`${root}/${prefix}recent`, "new");
+  const f = fixture(t, { downloadsDir: `${dir}/downloads` });
+  const info = t.mock.method(f.host.logger, "info");
+  await f.start();
+  await until(() => info.mock.callCount() === 1);
+  assert.deepEqual((await readdir(root)).sort(), [".marker", prefix + "link", prefix + "nested", prefix + "recent", "notes.txt"]);
+  assert.equal(await readFile(`${root}/${prefix}link`, "utf8"), "old");
+  assert.deepEqual(f.warnings, []);
+});
+
+test("byte retention evicts oldest first, excluding unrelated files and symlinks from the total", async (t) => {
+  const dir = await downloadDir(t);
+  for (const [i, name] of ["z", "b", "a"].entries()) {
+    await writeFile(`${dir}/${prefix}${name}`, "123");
+    await utimes(`${dir}/${prefix}${name}`, i + 1, i + 1);
+  }
+  await writeFile(`${dir}/notes`, "unrelated");
+  await symlink(prefix + "a", `${dir}/${prefix}link`);
+  const f = fixture(t, { downloadsDir: dir, downloadsRetentionDays: 0, downloadsMaxBytes: 6 });
+  const info = t.mock.method(f.host.logger, "info");
+  await f.start();
+  await until(() => info.mock.callCount() === 1);
+  assert.deepEqual((await readdir(dir)).sort(), [prefix + "a", prefix + "b", prefix + "link", "notes"]);
+  assert.deepEqual(f.warnings, []);
+});
+
+test("a failed unlink leaves bytes charged and continues eviction", async (t) => {
+  const dir = await downloadDir(t);
+  for (const [i, name] of ["locked", "old", "fresh"].entries()) {
+    const path = `${dir}/${prefix}${name}`;
+    await writeFile(path, "123");
+    if (i < 2) await utimes(path, i + 1, i + 1);
+  }
+  const unlink = fs.unlink;
+  t.mock.method(fs, "unlink", async (path: string) => {
+    if (path.endsWith("-locked")) throw Object.assign(new Error("locked"), { code: "EACCES" });
+    await unlink(path);
+  });
+  const f = fixture(t, { downloadsDir: dir, downloadsRetentionDays: 0, downloadsMaxBytes: 6 });
+  const info = t.mock.method(f.host.logger, "info");
+  await f.start();
+  await until(() => info.mock.callCount() === 1);
+  assert.deepEqual(f.warnings, ["Could not remove Slack downloads"]);
+  assert.deepEqual((await readdir(dir)).sort(), [prefix + "fresh", prefix + "locked"]);
+});
+
+test("fresh downloads survive even when they alone exceed the byte cap", async (t) => {
+  const dir = await downloadDir(t);
+  const old = `${dir}/${prefix}old`;
+  await writeFile(old, "old");
+  await utimes(old, 1, 1);
+  await writeFile(`${dir}/${prefix}active`, "active");
+  const f = fixture(t, { downloadsDir: dir, downloadsMaxBytes: 1 });
+  const info = t.mock.method(f.host.logger, "info");
+  await f.start();
+  await until(() => info.mock.callCount() === 1);
+  assert.deepEqual(await readdir(dir), [prefix + "active"]);
+});
+
+test("startup does not wait for pruning and stop cancels a pending scan before deletion", async (t) => {
+  const dir = await downloadDir(t);
+  const file = `${dir}/${prefix}old`;
+  await writeFile(file, "keep");
+  await utimes(file, 1, 1);
+  const scan = gate();
+  const read = t.mock.method(fs, "readdir", async () => {
+    await scan.promise;
+    return [prefix + "old"];
+  });
+  const f = fixture(t, { downloadsDir: dir });
+  let started = false;
+  const starting = f.start().then(() => { started = true; });
+  try {
+    await until(() => read.mock.callCount() && started);
+    await starting;
+    const stopped = f.medium.stop();
+    await until(() => f.disconnects);
+    scan.resolve();
+    await stopped;
+  } finally {
+    scan.resolve();
+  }
+  assert.equal(await readFile(file, "utf8"), "keep");
+  assert.deepEqual(f.warnings, []);
+});
+
+test("zero limits keep old downloads and stop cancels the periodic sweep", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const dir = await downloadDir(t);
+  const file = `${dir}/${prefix}old`;
+  await writeFile(file, "keep");
+  await utimes(file, 1, 1);
+  const f = fixture(t, { downloadsDir: dir, downloadsRetentionDays: 0, downloadsMaxBytes: 0 });
+  const info = t.mock.method(f.host.logger, "info");
+  await f.start();
+  assert.equal(await readFile(file, "utf8"), "keep");
+  assert.equal(info.mock.callCount(), 0);
+  await f.reload({ downloadsRetentionDays: 1 });
+  t.mock.timers.tick(3_600_000);
+  await until(() => info.mock.callCount() === 1);
+  assert.deepEqual(await readdir(dir), []);
+  await f.medium.stop();
+  await writeFile(file, "keep");
+  await utimes(file, 1, 1);
+  t.mock.timers.tick(3_600_000);
+  await f.medium.stop(); // Drain any sweep accidentally scheduled after shutdown.
+  assert.equal(await readFile(file, "utf8"), "keep");
   assert.deepEqual(f.warnings, []);
 });
 
@@ -1738,8 +1868,120 @@ test("a native stop with a lost acknowledgement never reposts an already visible
   assert.deepEqual(f.warnings, ["Slack streaming reply write failed"]);
 });
 
+for (const { formatMrkdwn, failStop } of [
+  { formatMrkdwn: true, failStop: false }, { formatMrkdwn: false, failStop: false },
+  { formatMrkdwn: true, failStop: true }, { formatMrkdwn: false, failStop: true },
+]) {
+  test(`native overflow ${formatMrkdwn ? "mid-stream" : "at finish"} with ${failStop ? "failed" : "successful"} stop renders bounded ${formatMrkdwn ? "Markdown" : "plain text"} chunks`, async (t) => {
+    const f = fixture(t, { streamBufferSize: 1, formatMrkdwn });
+    let stops = 0;
+    const turn = gate();
+    const ts = "native-draft";
+    const first = "x".repeat(11_500);
+    const final = first + "y".repeat(12_424);
+    f.controls.slack = async (method) => {
+      if (method === "chat.startStream") {
+        f.messages.set(ts, first);
+        return { ok: true, ts };
+      }
+      if (method === "chat.appendStream") throw slackPlatformError("msg_too_long");
+      if (method === "chat.stopStream") {
+        if (++stops === 1 && failStop) throw new Error("lost overflow stop acknowledgement");
+        return { ok: true, ts };
+      }
+    };
+    f.controls.dispatch = async (input) => {
+      input.onEvent?.({ type: "delta", text: first });
+      await turn.promise;
+      return done(input, final);
+    };
+    await f.start();
+    try {
+      await f.emit();
+      await until(() => f.messages.has(ts));
+      if (formatMrkdwn) {
+        f.dispatches[0].onEvent?.({ type: "delta", text: final.slice(first.length, 12_001) });
+        await until(() => f.calls.some(({ method }) => method === "chat.stopStream"));
+        f.dispatches[0].onEvent?.({ type: "delta", text: final.slice(12_001) });
+      }
+    } finally {
+      turn.resolve();
+    }
+    await until(() => f.intents.some(i => i.status === "committed" && i.platformReceipt?.messageId === ts));
+    const writes = f.calls.filter(({ method }) => method.startsWith("chat."));
+    const limit = formatMrkdwn ? 11_500 : 3200;
+    assert.deepEqual(writes.map(w => w.method), ["chat.startStream", "chat.stopStream", ...(failStop ? ["chat.stopStream"] : []), "chat.update",
+      ...Array(Math.ceil(final.length / limit) - 1).fill("chat.postMessage")]);
+    assert.deepEqual(writes[1].args.chunks, [], "stop must not flush the oversized tail");
+    const edit = failStop ? 3 : 2;
+    assert.equal(writes[edit].args.ts, ts);
+    for (const { args } of writes.slice(edit)) {
+      const chunk = formatMrkdwn ? args.markdown_text : args.text;
+      assert.ok(typeof chunk === "string" && chunk.length <= limit);
+    }
+    assert.equal([...f.messages.values()].join(""), final);
+    assert.deepEqual(f.warnings, failStop ? ["Slack streaming reply write failed"] : []);
+  });
+}
+
+test("overflow before a visible native message immediately streams legacy drafts", async (t) => {
+  const f = fixture(t, { streamThrottleMs: 0 });
+  const turn = gate();
+  const draft = "a".repeat(12_001);
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: draft });
+    await turn.promise;
+    return done(input, draft + " final");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => [...f.messages.values()].join("") === draft);
+    assert.equal(f.intents[1].status, "failed");
+    f.dispatches[0].onEvent?.({ type: "delta", text: " more" });
+    await until(() => [...f.messages.values()].join("") === draft + " more");
+  } finally {
+    turn.resolve();
+  }
+  await until(() => [...f.messages.values()].join("") === draft + " final");
+  assert.ok(!f.calls.some(({ method }) => method.endsWith("Stream")));
+  assert.deepEqual(f.warnings, []);
+});
+
+test("a silent final deletes the proactively closed native draft", async (t) => {
+  const f = fixture(t, { streamBufferSize: 1 });
+  const turn = gate();
+  const ts = "draft";
+  f.controls.slack = async (method) => {
+    if (method === "chat.startStream") {
+      f.messages.set(ts, "draft");
+      return { ok: true, ts };
+    }
+    if (method === "chat.stopStream") return { ok: true, ts };
+  };
+  f.controls.dispatch = async (input) => {
+    input.onEvent?.({ type: "delta", text: "draft" });
+    await turn.promise;
+    return done(input, "NO_REPLY");
+  };
+  await f.start();
+  try {
+    await f.emit();
+    await until(() => f.messages.has(ts));
+    f.dispatches[0].onEvent?.({ type: "delta", text: "x".repeat(12_000) });
+    await until(() => f.calls.some(({ method }) => method === "chat.stopStream"));
+  } finally {
+    turn.resolve();
+  }
+  await until(() => f.intents.at(-1)?.status === "failed");
+  assert.deepEqual(f.calls.filter(c => c.method.startsWith("chat.")).map(c => c.method),
+    ["chat.startStream", "chat.stopStream", "chat.delete"]);
+  assert.equal(f.messages.size, 0);
+  assert.deepEqual(f.warnings, []);
+});
+
 test("a failed native append finalizes the known stream and updates it with the complete reply", async (t) => {
-  const f = fixture(t, { streamBufferSize: 1, rateLimitMaxWaitMs: 1300, rateLimitMaxAttempts: 2 });
+  const f = fixture(t, { streamBufferSize: 1, replyFlushTimeoutMs: 100, rateLimitMaxWaitMs: 1300, rateLimitMaxAttempts: 2 });
   const turn = gate();
   const ts = "native-draft";
   let edits = 0;

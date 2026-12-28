@@ -1,6 +1,6 @@
 import { isSilentReply, SILENT_SENTINELS, startTimer } from "@unblocklabs/ooda-sdk";
 import type { TurnEvent } from "@unblocklabs/ooda-sdk";
-import { isDefiniteCreateRejection, slackError, splitSlackText, withTimeoutSignal } from "./outbound.js";
+import { isDefiniteCreateRejection, MAX_PLAIN_TEXT, MAX_STREAM_TEXT, slackError, splitSlackText, withTimeoutSignal } from "./outbound.js";
 import { SlackMessageSlot } from "./slot.js";
 import type { ReplyWriter } from "./writer.js";
 
@@ -12,6 +12,7 @@ type NativeStream = NonNullable<ReturnType<ReplyWriter["startStream"]>> & {
 type ReplyDelivery =
   | { kind: "pending" | "legacy" }
   | { kind: "native"; stream: NativeStream }
+  | { kind: "nativeClosed"; stream: NativeStream; ts: string }
   | { kind: "nativeBroken"; stream: NativeStream; ts: string; code?: string }
   | { kind: "nativeRejected" | "nativeUncertain"; stream: NativeStream; ts?: string; code?: string };
 
@@ -76,12 +77,23 @@ export class SlackReply {
     }
     if (this.delivery.kind === "native") {
       await this.appendNative(this.delivery.stream, this.buffer, signal);
-    } else {
+    }
+    if (this.delivery.kind === "legacy") {
       await this.render(this.buffer, signal);
     }
   }
 
   private async appendNative(stream: NativeStream, text: string, signal?: AbortSignal): Promise<void> {
+    if (text.length > MAX_STREAM_TEXT) {
+      if (!stream.ts) {
+        stream.record("failed");
+        this.delivery = { kind: "legacy" };
+        return;
+      }
+      const ts = await this.closeNative(stream, "overflow");
+      if (ts) this.delivery = { kind: "nativeClosed", stream, ts };
+      return;
+    }
     const tail = text.slice(stream.offset);
     if (!tail) return;
     const endWrite = this.writer.beginWrite();
@@ -106,12 +118,12 @@ export class SlackReply {
     }
   }
 
-  private failNative(stream: NativeStream, error: unknown, stage: "append" | "stop"): void {
+  private failNative(stream: NativeStream, error: unknown, stage: "append" | "overflow" | "stop"): void {
     const code = slackError(error);
     // stop() can create an empty stream before trying to publish its buffered text.
     const ts = stream.ts ?? stream.streamer.ts;
     const rejected = !stream.ts && isDefiniteCreateRejection(error);
-    this.delivery = stage === "append" && ts
+    this.delivery = stage !== "stop" && ts
       ? { kind: "nativeBroken", stream, ts, code }
       : { kind: rejected ? "nativeRejected" : "nativeUncertain", stream, ts, code };
     if (!ts || !rejected) this.writer.settleCreate(rejected ? "rejected" : "uncertain");
@@ -131,6 +143,15 @@ export class SlackReply {
     if (!text || (rewritten && !stream.ts)) return false;
     if (!rewritten) await this.appendNative(stream, text, this.flushSignal());
     if (this.delivery.kind !== "native") return false;
+    const ts = await this.closeNative(stream, "stop");
+    if (!ts) return false;
+    // Native streams are append-only; a rewrite must succeed before we commit the final reply.
+    if (rewritten) await this.completeNativeEdit(stream, ts, text);
+    else stream.record("committed", ts);
+    return true;
+  }
+
+  private async closeNative(stream: NativeStream, stage: "overflow" | "stop"): Promise<string | undefined> {
     let ts: string | undefined;
     const endWrite = this.writer.beginWrite();
     try {
@@ -143,14 +164,11 @@ export class SlackReply {
       endWrite("sent");
     } catch (error) {
       endWrite(!stream.ts && isDefiniteCreateRejection(error) ? "noop" : "uncertain");
-      this.failNative(stream, error, "stop");
-      return false;
+      this.failNative(stream, error, stage);
+      return;
     }
     this.writer.confirmVisible();
-    // Native streams are append-only; a rewrite must succeed before we commit the final reply.
-    if (rewritten) await this.completeNativeEdit(stream, ts, text);
-    else stream.record("committed", ts);
-    return true;
+    return ts;
   }
 
   /** Returns true only when a replacement legacy create is safe. */
@@ -160,12 +178,14 @@ export class SlackReply {
     if (!("stream" in delivery)) return true;
     const { stream } = delivery;
     const ts = delivery.kind === "native" ? stream.ts : delivery.ts;
-    const code = delivery.kind === "native" ? undefined : delivery.code;
-    if (text && delivery.kind === "nativeBroken") {
-      try {
-        await this.writer.stopBrokenStream(delivery.ts, this.flushSignal());
-      } catch (error) {
-        this.writer.warn(error); // Still try the idempotent edit; the stream may already be closed.
+    const code = "code" in delivery ? delivery.code : undefined;
+    if (text && (delivery.kind === "nativeClosed" || delivery.kind === "nativeBroken")) {
+      if (delivery.kind === "nativeBroken") {
+        try {
+          await this.writer.stopBrokenStream(delivery.ts, this.flushSignal());
+        } catch (error) {
+          this.writer.warn(error); // Still try the idempotent edit; the stream may already be closed.
+        }
       }
       await this.completeNativeEdit(stream, delivery.ts, text);
       return false;
@@ -189,7 +209,7 @@ export class SlackReply {
   private async completeNativeEdit(stream: NativeStream, ts: string, text: string): Promise<void> {
     try {
       // A lost timestamp can leave us with a fresh final post instead.
-      const finalTs = await this.render(text, this.flushSignal(), true, ts);
+      const finalTs = await this.render(text, this.writer.shutdownSignal, true, ts);
       stream.record(finalTs === ts ? "committed" : finalTs ? "failed" : "unknown", ts);
     } catch (error) {
       stream.record("unknown", ts, slackError(error));
@@ -198,7 +218,8 @@ export class SlackReply {
   }
 
   private async render(text: string, signal: AbortSignal, final = false, knownTs?: string): Promise<string | undefined> {
-    const chunks = splitSlackText(text);
+    const limit = this.cfg.formatMrkdwn ? (knownTs ? MAX_STREAM_TEXT : undefined) : MAX_PLAIN_TEXT;
+    const chunks = splitSlackText(text, limit);
     let firstTs: string | undefined;
     for (const [i, chunk] of chunks.entries()) {
       if (final) signal.throwIfAborted();

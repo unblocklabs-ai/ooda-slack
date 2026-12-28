@@ -10,7 +10,7 @@ import { ChildCardPresenter } from "./cards.js";
 import { ambientSlackEvent, decodeSlackEntities, routeSlackEvent, slackSenderWorkspace, slackSessionKey, type SlackInboundEvent } from "./classify.js";
 import { normalizeSlackConfig, type SlackConfig } from "./config.js";
 import { createSlackDirectory, type SlackDirectory } from "./directory.js";
-import { downloadSlackFile } from "./files.js";
+import { downloadSlackFile, pruneSlackDownloads } from "./files.js";
 import { assertSlackAccount, createSignalClient, isDefiniteCreateRejection, parseSlackAddress, postClient, postSlack, SlackDeliveryRejectedError, SlackPostUncertainError, slackBlocks, slackBody, slackError, splitSlackText, withTimeoutSignal, writeSlack, type DeliverySource, type SlackBlocks, type SlackPosting, type SlackReceiptDetails } from "./outbound.js";
 import { SlackReply } from "./reply.js";
 import { SlackStatus, type WriteAttemptOutcome } from "./status.js";
@@ -91,6 +91,7 @@ export class SlackAdapter implements OodaMedium {
   private socket?: SocketModeClient;
   // Started and not stopped, even while a failed reload has left no socket.
   private running = false;
+  private downloadsTimer?: NodeJS.Timeout;
   private bot?: { userId: string; botId?: string; teamId?: string };
   private unsubscribeChildren?: () => void;
   private readonly pending = new Set<Promise<void>>();
@@ -178,9 +179,21 @@ export class SlackAdapter implements OodaMedium {
       this.recoverIngress(this.cfg);
       await socket.start();
       this.cards.resume();
+      void this.sweepDownloads();
     } catch (error) {
       await this.disconnect(undefined, keepCardsOnFailure).catch(() => {});
       throw error;
+    }
+  }
+
+  private async sweepDownloads(): Promise<void> {
+    const { signal } = this.shutdown;
+    await this.track(pruneSlackDownloads(this.cfg, signal).then(({ deleted, failed }) => {
+      if (failed) this.host.logger.warn("Could not remove Slack downloads", { failed });
+      if (deleted) this.host.logger.info("Pruned Slack downloads", { deleted });
+    }), "Slack download pruning failed");
+    if (!signal.aborted) {
+      this.downloadsTimer = setTimeout(() => void this.sweepDownloads(), 3_600_000).unref();
     }
   }
 
@@ -204,6 +217,7 @@ export class SlackAdapter implements OodaMedium {
     socket?.off("app_mention", this.onSocketEvent);
     const reason = new Error(abortReason);
     this.shutdown.abort(reason);
+    clearTimeout(this.downloadsTimer);
     const terminal = this.cards.prepareToStop(keepCards);
     if (terminal) {
       let timer: ReturnType<typeof setTimeout> | undefined;

@@ -1,8 +1,60 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import fs, { mkdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { SlackFile } from "./classify.js";
 import type { SlackConfig } from "./config.js";
+
+const DOWNLOAD_PREFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/i;
+
+function isMissing(error: unknown) {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+function ignoreMissing(error: unknown) {
+  if (!isMissing(error)) throw error;
+}
+
+export async function pruneSlackDownloads(
+  { downloadsDir, downloadsRetentionDays, downloadsMaxBytes }: SlackConfig,
+  signal: AbortSignal,
+  graceMs = 60 * 60 * 1000,
+) {
+  const result = { deleted: 0, failed: 0 };
+  if (signal.aborted || (!downloadsRetentionDays && !downloadsMaxBytes)) return result;
+  const dir = await fs.stat(downloadsDir).catch(ignoreMissing);
+  if (signal.aborted || !dir?.isDirectory()) return result;
+
+  const now = Date.now();
+  const cutoff = downloadsRetentionDays ? now - downloadsRetentionDays * 86_400_000 : -Infinity;
+  const files = [];
+  let total = 0;
+  for (const name of await fs.readdir(downloadsDir)) {
+    if (signal.aborted) return result;
+    if (!DOWNLOAD_PREFIX.test(name)) continue;
+    const path = join(downloadsDir, name);
+    const stat = await fs.lstat(path).catch(ignoreMissing);
+    if (!stat?.isFile()) continue;
+    files.push({ path, size: stat.size, mtime: stat.mtimeMs });
+    total += stat.size;
+  }
+
+  for (const file of files.sort((a, b) => a.mtime - b.mtime)) {
+    if (signal.aborted) break;
+    const overBudget = downloadsMaxBytes > 0 && total > downloadsMaxBytes;
+    if (file.mtime >= cutoff && (!overBudget || file.mtime > now - graceMs)) break;
+    try {
+      await fs.unlink(file.path);
+      result.deleted++;
+    } catch (error) {
+      if (!isMissing(error)) {
+        result.failed++;
+        continue;
+      }
+    }
+    total -= file.size;
+  }
+  return result;
+}
 
 export async function downloadSlackFile(cfg: SlackConfig, file: SlackFile, signal?: AbortSignal) {
   const source = file.url_private_download || file.url_private;

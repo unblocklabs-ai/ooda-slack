@@ -76,6 +76,8 @@ export interface SlackConfig {
   threadStatusThrottleMs: number;
   threadStatusTimeoutMs: number;
   downloadsDir: string;
+  downloadsRetentionDays: number;
+  downloadsMaxBytes: number;
   downloadMaxBytes: number;
   toolDownloadTimeoutMs: number;
   /** Pointer-first `message.ambient` signals for messages that do not dispatch a turn. `channels: []` = everywhere. */
@@ -199,6 +201,8 @@ export function normalizeSlackConfig(raw: Record<string, unknown>, stateDir: str
     threadStatusThrottleMs: timer("threadStatusThrottleMs", 1500),
     threadStatusTimeoutMs: timer("threadStatusTimeoutMs", 2000),
     downloadsDir: resolve(stateDir, expandHome(string(raw.downloadsDir) ?? "slack-downloads")),
+    downloadsRetentionDays: number("downloadsRetentionDays", 14),
+    downloadsMaxBytes: number("downloadsMaxBytes", 0),
     downloadMaxBytes: number("downloadMaxBytes", 25 * 1024 * 1024),
     toolDownloadTimeoutMs: timer("toolDownloadTimeoutMs", 30_000),
     observeAmbient: {

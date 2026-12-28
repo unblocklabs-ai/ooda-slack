@@ -9,16 +9,21 @@ import { markdownToSlack } from "./mrkdwn.js";
 
 export type SlackBlocks = Extract<ChatPostMessageArguments, { blocks: unknown }>["blocks"];
 export const MAX_TEXT = 3900;
+// Leave room for Slack's formatting expansion on plain chat.update calls.
+export const MAX_PLAIN_TEXT = 3200;
 export const MAX_MARKDOWN_TEXT = 12_000;
+export const MAX_STREAM_TEXT = MAX_MARKDOWN_TEXT - 500;
 
-export function splitSlackText(text: string): string[] {
+type ChunkLimit = typeof MAX_TEXT | typeof MAX_PLAIN_TEXT | typeof MAX_STREAM_TEXT | typeof MAX_MARKDOWN_TEXT;
+
+export function splitSlackText(text: string, limit: ChunkLimit = MAX_TEXT): string[] {
   const chunks: string[] = [];
-  while (text.length > MAX_TEXT) {
-    const window = text.slice(0, MAX_TEXT);
-    const floor = Math.floor(MAX_TEXT * 0.75);
+  while (text.length > limit) {
+    const window = text.slice(0, limit);
+    const floor = Math.floor(limit * 0.75);
     const newline = window.lastIndexOf("\n") + 1;
     const space = window.lastIndexOf(" ") + 1;
-    let end = newline >= floor ? newline : space >= floor ? space : MAX_TEXT;
+    let end = newline >= floor ? newline : space >= floor ? space : limit;
     if (/[\uD800-\uDBFF]/.test(window[end - 1])) end--;
     chunks.push(text.slice(0, end));
     text = text.slice(end);

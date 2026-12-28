@@ -47,4 +47,6 @@ Incoming sender lookups cache results and failures for `userLookupCacheMs` (defa
 
 `dmOpenTimeoutMs` defaults to 15,000. Set it to `0` to disable the deadline; stopping the adapter still cancels pending DM opens.
 
+Use a dedicated `downloadsDir` (default `slack-downloads` under the state directory). On startup and hourly, Slack removes regular files with the `<uuid>-` download prefix older than `downloadsRetentionDays` (default 14, 0 keeps files indefinitely by age), then removes the oldest remaining files by modification time until their combined size fits `downloadsMaxBytes` (default 0, unlimited). Files under one hour old count toward the byte limit but are protected from eviction. The directory itself may be a symlink. Symlink entries and subdirectories are skipped. The separate `downloadMaxBytes` limit applies per attachment.
+
 Local caps are `nameCacheMax` (1,000 cached users), `threadParticipationCacheMax` (1,000 tracked/missed threads), `downloadMaxBytes` (25 MiB), and `taskCardTitleMaxChars` / `taskCardOutputMaxChars` / `taskCardBodyMaxChars` (180 / 320 / 2,800). Set any of these to `0` to remove that local cap; Slack's Block Kit limits still apply. `toolDownloadTimeoutMs` defaults to 30,000; `0` disables the download deadline. Automatic child cards require the child's Slack account to match the connected account.
