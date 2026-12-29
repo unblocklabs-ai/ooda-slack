@@ -2467,6 +2467,7 @@ function taskSummary(args: Record<string, unknown>) {
 }
 
 test("task card summaries bound multiline progress and clear milestones on every terminal state", async (t) => {
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
   const f = fixture(t, { subagentCards: true, subagentCardStyle: "task_card", taskCardTitleMaxChars: 0, taskCardBodyMaxChars: 0 });
   const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
@@ -2485,13 +2486,16 @@ test("task card summaries bound multiline progress and clear milestones on every
 
     const count = cardWrites(f).length;
     await publish({ type: "ended", child: { ...child, status, endedAt: Date.now() } });
-    await until(() => cardWrites(f).length > count);
+    await settle(); // The presenter closes the card asynchronously after the edit.
     await publish(progress);
+    t.mock.timers.tick(30_000);
+    await settle();
     const terminal = cardWrites(f).slice(count);
     assert.deepEqual(terminal.map(({ method }) => method), ["chat.update"]);
     assert.equal(terminal[0].args.ts, f.cardIds.get(child.runId));
     const state = status === "killed" ? "cancelled" : status;
-    assert.ok(taskSummary(terminal[0].args).endsWith(` — ${state}\nFinished (1m 12s)`));
+    const label = { completed: "Finished", failed: "Failed", killed: "Cancelled", interrupted: "Interrupted" }[status];
+    assert.ok(taskSummary(terminal[0].args).endsWith(` — ${state}\n${label} (1m 12s)`));
   }
 });
 

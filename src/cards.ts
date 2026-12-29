@@ -87,7 +87,10 @@ function childLabel(child: ChildRunInfo): string {
 
 function activityLabel(child: ChildRunInfo, ended: boolean, operation?: string): string {
   const elapsed = elapsedTime(child.startedAt, child.endedAt ?? Date.now());
-  return `${ended ? "Finished" : operation ?? "Working"} (${elapsed})`;
+  const label = ended
+    ? child.status === "completed" ? "Finished" : terminalLabel(child.status)
+    : operation ?? "Working";
+  return `${label} (${elapsed})`;
 }
 
 function activityDetails(activity: string, bodyLimit: number, milestone?: string): string {
