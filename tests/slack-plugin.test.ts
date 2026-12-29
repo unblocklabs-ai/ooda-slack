@@ -2458,6 +2458,43 @@ test("stopping drops a child post waiting on its parent but drains a known card'
   }
 });
 
+function taskSummary(args: Record<string, unknown>) {
+  const blocks = args.blocks as { type: string; text?: { type: string; text: string } }[];
+  assert.deepEqual(blocks.map(({ type }) => type), ["task_card", "section"]);
+  const summary = blocks[1].text;
+  assert.ok(summary && summary.type === "plain_text");
+  return summary.text;
+}
+
+test("task card summaries bound multiline progress and clear milestones on every terminal state", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
+  const f = fixture(t, { subagentCards: true, subagentCardStyle: "task_card", taskCardTitleMaxChars: 0, taskCardBodyMaxChars: 0 });
+  const publish = (event: ChildLifecycleEvent) => Promise.all([...f.childListeners].map((listener) => listener(event)));
+  await f.start();
+  for (const status of ["completed", "failed", "killed", "interrupted"] as const) {
+    const child = { ...researchChild(), runId: status, startedAt: Date.now() - 72_000, label: "Refresh\ninventory " + "x".repeat(400) };
+    await publish({ type: "spawned", child });
+    const progress = planProgressEvent(child, { statusText: "[verify] Checking\nformulas " + "y".repeat(3200) + " expanded only" });
+    await publish(progress);
+    const update = cardWrites(f).at(-1)!.args;
+    const summary = taskSummary(update);
+    assert.match(summary, /^Refresh inventory x+… — running\n\[verify\] Checking formulas y+… · Working \(1m 12s\)$/);
+    const [heading, activity] = summary.split("\n");
+    assert.ok(heading.length <= 200 && activity.length <= 240);
+    assert.match(JSON.stringify((update.blocks as unknown[])[0]), /expanded only/);
+
+    const count = cardWrites(f).length;
+    await publish({ type: "ended", child: { ...child, status, endedAt: Date.now() } });
+    await until(() => cardWrites(f).length > count);
+    await publish(progress);
+    const terminal = cardWrites(f).slice(count);
+    assert.deepEqual(terminal.map(({ method }) => method), ["chat.update"]);
+    assert.equal(terminal[0].args.ts, f.cardIds.get(child.runId));
+    const state = status === "killed" ? "cancelled" : status;
+    assert.ok(taskSummary(terminal[0].args).endsWith(` — ${state}\nFinished (1m 12s)`));
+  }
+});
+
 test("zero cadence updates the same task card immediately without exposing raw tool names", async (t) => {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 300_000 });
   const f = fixture(t, { subagentCards: true, subagentCardStyle: "task_card", subagentCardUpdateIntervalMs: 0 });
@@ -2479,6 +2516,9 @@ test("zero cadence updates the same task card immediately without exposing raw t
   assert.equal(writes[1].args.ts, cardTs);
   assert.equal(writes[2].args.ts, cardTs);
   assert.doesNotMatch(JSON.stringify(writes[1].args), /private-|secret/);
+  assert.deepEqual(writes.map(({ args }) => taskSummary(args)), [
+    "Research — running\nWorking (0s)", "Research — running\nWorking with tools (0s)", "Research — completed\nFinished (0s)",
+  ]);
   const blocks = writes.map(({ args }) => (args.blocks as Record<string, unknown>[])[0]);
   assert.deepEqual(blocks.map(({ type, task_id, status }) => [type, task_id, status]), [
     ["task_card", child.runId, "in_progress"], ["task_card", child.runId, "in_progress"], ["task_card", child.runId, "complete"],
@@ -3978,9 +4018,8 @@ type PlanJson = { type: "plan"; title: string; tasks: PlanTaskJson[] };
 
 function planIn(args: Record<string, unknown> | undefined): PlanJson {
   const blocks = Array.isArray(args?.blocks) ? args.blocks as { type?: unknown }[] : [];
-  const plan = blocks.find((block) => block.type === "plan");
-  assert.ok(plan, `expected a plan block in ${JSON.stringify(args?.blocks)}`);
-  return plan as PlanJson;
+  assert.deepEqual(blocks.map(({ type }) => type), ["plan"]);
+  return blocks[0] as PlanJson;
 }
 
 function planRows(plan: PlanJson) {

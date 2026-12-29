@@ -85,9 +85,12 @@ function childLabel(child: ChildRunInfo): string {
   return child.label?.trim() || "Background task";
 }
 
-function activityDetails(child: ChildRunInfo, ended: boolean, bodyLimit: number, { milestone, operation }: Activity): string {
+function activityLabel(child: ChildRunInfo, ended: boolean, operation?: string): string {
   const elapsed = elapsedTime(child.startedAt, child.endedAt ?? Date.now());
-  const activity = `${ended ? "Finished" : operation ?? "Working"} (${elapsed})`;
+  return `${ended ? "Finished" : operation ?? "Working"} (${elapsed})`;
+}
+
+function activityDetails(activity: string, bodyLimit: number, milestone?: string): string {
   const milestoneLimit = bodyLimit - activity.length - " · ".length;
   return milestone && (!bodyLimit || milestoneLimit > 0)
     ? `${boundedText(milestone, bodyLimit ? milestoneLimit : 0)} · ${activity}`
@@ -99,17 +102,22 @@ function outcomeText(child: ChildRunInfo, cfg: SlackConfig): string {
   return outcome ? boundedText(boundedText(stripBasicMarkdown(outcome).trim(), cfg.taskCardOutputMaxChars), cfg.taskCardBodyMaxChars) : "";
 }
 
-function cardHeading(child: ChildRunInfo, cfg: SlackConfig): string {
+function formatCardContent(child: ChildRunInfo, cfg: SlackConfig, ended: boolean, { milestone, operation }: Activity) {
   const title = boundedText(childLabel(child), cfg.taskCardTitleMaxChars);
-  return `${title} — ${child.status === "killed" ? "cancelled" : child.status}`;
+  const state = ` — ${child.status === "killed" ? "cancelled" : child.status}`;
+  const heading = title + state;
+  const activity = activityLabel(child, ended, operation);
+  const details = activityDetails(activity, cfg.taskCardBodyMaxChars, milestone);
+  const output = ended ? outcomeText(child, cfg) : "";
+  const lines = [heading, details, output].filter(Boolean);
+  return { title, state, heading, activity, details, output, text: lines.join("\n"), sections: lines.map(plainSection) as SlackBlocks };
 }
 
-function formatCardContent(child: ChildRunInfo, cfg: SlackConfig, ended: boolean, activity: Activity) {
-  const title = boundedText(childLabel(child), cfg.taskCardTitleMaxChars);
-  const details = activityDetails(child, ended, cfg.taskCardBodyMaxChars, activity);
-  const output = ended ? outcomeText(child, cfg) : "";
-  const lines = [cardHeading(child, cfg), details, output].filter(Boolean);
-  return { title, details, output, text: lines.join("\n"), sections: lines.map(plainSection) as SlackBlocks };
+// Reserve room for state and elapsed time even when local title and body caps are disabled.
+function taskSummary({ title, state, activity }: CardContent, bodyLimit: number, milestone?: string) {
+  const heading = boundedText(title.replace(/\s+/g, " ").trim(), 200 - state.length) + state;
+  const details = activityDetails(activity, Math.min(bodyLimit || 240, 240), milestone?.replace(/\s+/g, " ").trim());
+  return plainSection(`${heading}\n${details}`);
 }
 
 function terminalLabel(status: ChildRunInfo["status"]): string {
@@ -144,14 +152,14 @@ function planModel(card: ChildCard, cfg: SlackConfig, ended: boolean) {
       id: `${child.runId}:m${earlier + index + 1}`,
       title: boundedText(milestone, titleMax),
       status: index < timeline.length - 1 ? "complete" : "in_progress",
-      ...(index === timeline.length - 1 && { details: activityDetails(child, ended, bodyMax, { operation: card.operation }) }),
+      ...(index === timeline.length - 1 && { details: boundedText(activityLabel(child, ended, card.operation), bodyMax) }),
     }));
   } else {
     tasks = [{
       id: child.runId,
       title: boundedText(childLabel(child), titleMax),
       status: "in_progress",
-      details: activityDetails(child, ended, bodyMax, card),
+      details: boundedText(activityLabel(child, ended, card.operation), bodyMax),
     }];
   }
   if (ended) {
@@ -213,9 +221,8 @@ function cardContent(card: ChildCard, cfg: SlackConfig, ended: boolean, style: S
   const key = `${style}\n${base.text}\n${JSON.stringify([plan.title, plan.visible])}`;
   // A lone row reads best as the familiar card text; richer plans list every visible row.
   if (!plan.structured && plan.tasks.length <= 1) return { ...base, key, block };
-  const heading = cardHeading(card.child, cfg);
   const summary = [plan.title, ...plan.visible.map(taskLine)].join("\n");
-  const parts = [heading, summary, base.output].filter(Boolean);
+  const parts = [base.heading, summary, base.output].filter(Boolean);
   return { ...base, key, block, text: boundedText(parts.join("\n"), MAX_TEXT), sections: parts.map(plainSection) as SlackBlocks };
 }
 
@@ -587,6 +594,7 @@ export class ChildCardPresenter {
     const style = card.fallbackSections ? "section" : cfg.subagentCardStyle;
     const content = cardContent(card, cfg, ended, style);
     const { title, details, output, text, sections } = content;
+    const summary = style === "task_card" ? taskSummary(content, cfg.taskCardBodyMaxChars, ended ? undefined : card.milestone) : undefined;
     let task: SlackBlocks[number] | undefined;
     const sendWithFallback = async <T>(send: (blocks: SlackBlocks) => Promise<T>, writeSignal: AbortSignal): Promise<T> => {
       writeSignal.throwIfAborted();
@@ -606,7 +614,7 @@ export class ChildCardPresenter {
         };
       }
       try {
-        return await send([task]);
+        return await send(summary ? [task, summary] : [task]);
       } catch (error) {
         const code = slackError(error);
         if (code !== "invalid_blocks" && code !== "invalid_blocks_format") throw error;
